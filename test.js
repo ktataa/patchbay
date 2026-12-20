@@ -58,6 +58,10 @@ parseCodex(x, { type: 'session_meta', timestamp: ts, payload: { id: 'c1', cwd: '
 parseCodex(x, { type: 'event_msg', timestamp: ts, payload: { type: 'user_message', message: 'List files' } });
 parseCodex(x, { type: 'response_item', timestamp: ts, payload: { type: 'function_call', name: 'shell', call_id: 'k1', arguments: '{"command":["ls","-la"]}' } });
 assert.equal(x.activity, 'shell: ls -la');
+const cmd = 'echo ' + 'a'.repeat(200);
+parseCodex(x, { type: 'response_item', timestamp: ts, payload: { type: 'function_call', name: 'exec_command', call_id: 'k2', arguments: JSON.stringify({ cmd }) } });
+assert.equal(x.events.at(-1).d, cmd);
+assert(x.activity.endsWith('…'));
 parseCodex(x, { type: 'event_msg', timestamp: ts, payload: { type: 'task_complete', last_agent_message: 'Here.' } });
 assert.equal(x.status, 'idle');
 
@@ -116,7 +120,18 @@ assert.equal(x.status, 'idle');
   assert.equal(r.corrections.length, 1); assert.equal(r.corrections[0].total, 3); assert.equal(r.corrections[0].items[0].prev, 'I used the old API.');
   assert.equal(r.failures.length, 1, 'one repeated error; the permission refusals are not failures');
   assert.equal(r.failures[0].sessions, 3); assert.deepEqual(r.failures[0].cmds, ['grep']);
+  const extra = require('./patterns').openCodeSession([{ id: 'extra', location: { directory: '/Users/x/proj' } }], [{ k: 'user', s: 'hello', t: 1 }]);
+  const mixed = scan({ root, days: 1 }, [extra]);
+  assert.equal(mixed.scanned.sessions, 4);
+  for (const section of ['relearn', 'corrections', 'failures']) {
+    assert.strictEqual(r[section][0].hasOpenCode, false);
+    assert.strictEqual(mixed[section][0].hasOpenCode, true);
+  }
+  assert.deepEqual(mixed.claudeOnly.sources, r.sources);
+  assert.deepEqual(mixed.claudeOnly.failures, r.failures);
+  assert.deepEqual(mixed.toolbox, r.toolbox);
   const T = r.toolbox;
+  assert.deepEqual(T.cost.top.map(s => s.sid).sort(), ['c:s0', 'c:s1', 'c:s2']);
   assert.equal(T.cost.total, 4.5); assert.equal(T.cost.projects[0].sessions, 3);
   assert.deepEqual(T.mcp.map(m => [m.label, m.calls, m.errors, m.medianMs]), [['ZohoMCP', 3, 1, 4000]]);
   assert.deepEqual(T.skills.map(x => [x.name, x.calls, x.sessions]), [['plug:review', 3, 3]]);
@@ -219,5 +234,351 @@ assert.equal(x.status, 'idle');
   fs.rmSync(regHome, { recursive: true });
 }
 
-console.log(`ok (${agents.size} agents parsed)`);
-process.exit(0);
+async function testOpenCode() {
+  const { events, buildAgent, parseOpenCode, readAgent, refreshPending, refreshOnce, available, eventSession } = require('./opencode');
+  const { publishOpenCode, unavailableOpenCode, history, getPatterns, connectionChanged, loadSession } = require('./server');
+  const { openCodeSession, analyze, scanOpenCode } = require('./patterns');
+  const { runsOf, processInRun, helperEnd, readHistory, readLive } = require('./public/runs');
+
+  const user = { type: 'user', time: { created: 1 }, text: 'Scan this project' };
+  const session = { id: 'ses_a', parentID: 'ses_p', agent: 'general', title: 'Tests', location: { directory: '/project' }, time: { updated: 5 } };
+  const helper = buildAgent(session);
+  const fork = { ...session, id: 'fork', fork: {} };
+  const shell = { type: 'tool', id: 'call', name: 'shell', time: { created: 3, completed: 4 } };
+  const read = path => ({ type: 'tool', id: path, name: 'read', time: { created: 2 }, state: { status: 'running', input: { path } } });
+  const reply = content => ({ type: 'assistant', time: { created: 2, completed: 5 }, content });
+
+  // A failed or interrupted turn supersedes an earlier answer.
+  {
+    const idle = { type: 'idle', outcome: 'failed', time: { created: 6 }, error: { message: 'No credits' } };
+    const read = () => readAgent(session, false, [], async () => ({ data: [idle, reply([{ type: 'text', text: 'Earlier answer' }])] }));
+    assert.equal((await read()).status, 'error');
+    assert.equal((await read()).lastError, 'No credits');
+    idle.outcome = 'interrupted';
+    assert.equal((await read()).activity, 'Interrupted');
+    idle.outcome = 'succeeded';
+    assert.equal((await read()).status, 'idle');
+    assert.equal((await read()).lastError, '');
+  }
+
+  // Paginated history: a shell description is for display; Patterns needs the command.
+  {
+    const call = { ...shell, state: { status: 'completed', input: { command: 'npm test', description: 'Run tests' },
+      metadata: { exit: 1 }, content: [{ type: 'text', text: 'Error: missing file' }] } };
+    const message = reply([{ type: 'reasoning', text: 'private' }, { type: 'text', text: 'Failed' }, call, read('/project/a.js')]);
+    const pages = [{ data: [message], cursor: { next: 'a+b' } }, { data: [user] }];
+    const evs = await events('ses_a', [], async path => {
+      if (pages.length === 1) assert(path.endsWith('cursor=a%2Bb'));
+      return pages.shift();
+    });
+    assert.deepEqual(evs.map(e => e.k), ['user', 'tool', 'tool', 'tres', 'text']);
+    assert.equal(evs[3].ok, false);
+    assert.equal(evs[3].id, evs[2].id);
+    assert.equal(evs[2].s, 'Run tests');
+    assert.equal(evs[2].d, 'npm test');
+    assert(parseOpenCode([{ ...user, text: 'x'.repeat(4001) }])[0].s.endsWith('…'));
+    assert.equal(helper.parentId, 'o:ses_p');
+    assert.equal(buildAgent(fork).kind, 'session');
+    const s = openCodeSession([session], evs);
+    assert.equal(s.runs[0].reads, 1);
+    assert.equal(s.fails[0].cmd, 'npm test');
+    const late = openCodeSession([session], [...evs.slice(0, 3), { k: 'user', s: 'Next', t: 4 }, { ...evs[3], t: 8 }]);
+    const [item] = analyze(['a', 'b', 'c'].map(sid => ({ ...late, sid })), () => null).failures[0].items;
+    assert.equal(item.runT, 1);
+    assert.equal(item.t, 8);
+    assert.equal(analyze([s, { ...s, sid: 'ses_b' }], () => null).relearn[0].scans[0].sid, 'o:ses_a');
+  }
+
+  // Late results extend the scan without moving subsequent work back into it.
+  {
+    const scans = ['tres', 'bgend'].map(k => openCodeSession([{ ...session, id: k }], [
+      { k: 'user', t: 0, s: 'Scan project' }, { k: 'tool', n: 'Bash', id: 'a', t: 60000, s: 'ls' },
+      { k: 'user', t: 120000, s: 'Next' }, { k, id: 'a', t: 180000, ok: true },
+      { k: 'text', t: 190000, s: 'Working' }, { k: 'tool', n: 'Read', t: 200000, s: 'a.js' }
+    ]));
+    assert.equal(analyze(scans, () => null).relearn[0].minutes, 6);
+    for (const s of scans) {
+      assert.deepEqual(s.runs.map(r => r.busy), [180000, 80000]);
+      assert.deepEqual(s.runs.map(r => r.actions), [1, 1]);
+    }
+  }
+
+  // Two paths with identical display summaries still count as different files.
+  {
+    const dir = 'a'.repeat(170) + '/';
+    const evs = parseOpenCode([user, reply(['a.js', 'b.js'].map(f => read('/project/' + dir + f)))]);
+    assert.equal(evs[1].s, evs[2].s);
+    assert.deepEqual([...openCodeSession([session], evs).runs[0].files], [dir + 'a.js', dir + 'b.js']);
+  }
+
+  // A background command starts in a tool call and ends in a synthetic message.
+  {
+    const message = reply([{ ...shell, state: { status: 'completed', input: { command: 'npm test', background: true }, metadata: { shellID: 'sh_1' } } }]);
+    const job = { id: 'sh_1', shellID: 'sh_1', sessionID: session.id, kind: 'shell', status: 'running', time: { started: 3 } };
+    const jobs = new Map(), live = parseOpenCode([message]);
+    assert.equal(eventSession({ type: 'experimental.job.updated', data: { info: job } }, jobs), session.id);
+    assert.equal(live.find(e => e.id === 'sh_1').bg, true);
+    assert.equal(buildAgent(session, live, true, '', jobs.values()).background.sh_1.id, 'sh_1');
+    const end = { type: 'synthetic', time: { created: 6 }, metadata: { shellID: 'sh_1', state: 'completed' } };
+    assert.equal(parseOpenCode([message, end]).at(-1).k, 'bgend');
+  }
+
+  // A resumed helper and its child appear only where they did work.
+  const lead = { ...session, id: 'ses_p', parentID: null }, child = { ...session, id: 'child', parentID: session.id };
+  {
+    const team = new Map([lead, session, child].map(s => ['o:' + s.id, buildAgent(s)]));
+    const history = new Map([
+      ['o:ses_p', [1, 10, 20].map(t => ({ k: 'user', t }))],
+      [helper.id, [2, 10, 12].map(t => ({ k: 'tool', t }))],
+      ['o:child', [{ k: 'tool', t: 13 }]],
+    ]);
+    const runs = runsOf('o:ses_p', team, history);
+    assert.deepEqual(runs.map(r => r.actions), [1, 3, 0]);
+    assert.deepEqual(runs[1].team, [helper.id, 'o:child']);
+    assert.deepEqual(runs[1].steps.get(helper.id).map(e => e.t), [10, 12]);
+    for (const t of [9, 10, 11]) {
+      history.set(helper.id, [{ k: 'tool', id: 'a', t: 2 }, { k: 'tres', id: 'a', t }]);
+      const [first, second] = runsOf('o:ses_p', team, history);
+      assert.equal(first.steps.get(helper.id).at(-1).t, t);
+      assert(!second.steps.has(helper.id));
+    }
+    history.set(helper.id, [{ k: 'tool', bg: true, id: 'job', t: 2 }, { k: 'err', t: 3 }, { k: 'tool', id: 'b', t: 12 },
+      { k: 'bgend', id: 'job', t: 2000 }, { k: 'bgend', id: 'unknown', t: 2001 }]);
+    const [first, second, third] = runsOf('o:ses_p', team, history);
+    assert.equal(first.t1, 2000);
+    assert.deepEqual(first.steps.get(helper.id).map(e => e.k), ['tool', 'err', 'bgend']);
+    assert.equal(helperEnd(first.steps.get(helper.id), true), 3);
+    assert.deepEqual(second.steps.get(helper.id).map(e => e.id), ['b']);
+    assert.equal(third.steps.get(helper.id)[0].id, 'unknown');
+    const running = { t0: 2, bg: true, status: 'running' };
+    assert(processInRun(running, second, third.t0, true));
+    assert(!processInRun({ ...running, status: 'done' }, second, third.t0, true));
+    assert(!processInRun({ ...running, bg: false }, second, third.t0, true));
+    assert(!processInRun({ ...running, t0: 10 }, first, second.t0, true));
+    assert(processInRun({ ...running, t0: 10 }, first, second.t0, false));
+    team.get(helper.id).engine = 'claude';
+    const [original, later] = runsOf('o:ses_p', team, history);
+    assert.deepEqual(original.steps.get(helper.id), history.get(helper.id));
+    assert(!later.steps.has(helper.id));
+  }
+
+  // A broken session leaves the other projects, nested helpers and independent forks intact.
+  {
+    const seen = [];
+    const { sessions, skipped } = await scanOpenCode(1, {
+      sessions: async () => [child, session, lead, fork, { ...lead, id: 'bad' }, { ...lead, id: 'tmp', location: { directory: '/tmp/x' } }],
+      events: async id => {
+        seen.push(id);
+        if (id === 'bad') throw Error('unreadable');
+        return parseOpenCode([user, reply([read('/project/a.js')])]);
+      },
+    });
+    assert.equal(skipped, 1);
+    assert(!seen.includes('tmp'));
+    assert.deepEqual(sessions.map(s => s.source.map(a => a.id)), [['ses_p', 'ses_a', 'child'], ['fork']]);
+    assert.equal(sessions[0].runs[0].reads, 3);
+  }
+
+  // A live window cannot establish a session total, even after reconnecting.
+  {
+    const messages = Array.from({ length: 16 }, (_, i) => ({ type: 'shell', id: String(i), command: 'ls', time: { created: i + 2 } }));
+    const request = async path => ({ data: path.includes('type=user') ? [user] : messages.slice(-16).reverse() });
+    publishOpenCode(await readAgent(session, false, [], request));
+    const a = agents.get(helper.id);
+    assert.strictEqual(a.tools, null);
+    messages.push({ type: 'idle', time: { created: 18 } });
+    publishOpenCode(await readAgent(session, false, [], request));
+    publishOpenCode(buildAgent(session), true);
+    publishOpenCode(await readAgent(session, false, [], request));
+    assert.equal(a.events.filter(e => e.k === 'tool').length, 15);
+    assert.equal(a.events[0].s, user.text);
+    assert.strictEqual(a.tools, null);
+  }
+
+  // The prompt survives the event cap, even when one message contains hundreds of tools.
+  for (const n of [399, 400, 401]) {
+    const evs = [{ k: 'user', s: 'prompt' }, ...Array.from({ length: n - 1 }, (_, id) => ({ k: 'tool', id }))];
+    publishOpenCode(buildAgent(session, evs));
+    const a = agents.get(helper.id);
+    assert.equal(a.events.length, Math.min(n, 400));
+    assert.equal(a.events[0].s, 'prompt');
+    assert.equal(a.events.at(-1).id, n - 2);
+  }
+
+  // A slow read leaves two slots free, including on the next timer tick.
+  {
+    const running = new Set(), seen = [], pending = new Map(['a', 'b', 'c', 'd'].map(id => [id, 0]));
+    let finish;
+    const read = async id => {
+      seen.push(id);
+      if (id === 'a') await new Promise(resolve => { finish = resolve; });
+    };
+    const first = refreshPending(pending, read, assert.fail, 1, running);
+    assert.deepEqual(seen, ['a', 'b', 'c']);
+    pending.set('a', 0);
+    await Promise.resolve();
+    await refreshPending(pending, read, assert.fail, 2, running);
+    assert.deepEqual(seen, ['a', 'b', 'c', 'd']);
+    finish();
+    await first;
+    assert(pending.has('a'));
+  }
+
+  // Reconnect checks retained IDs absent from the listing without displacing active reads.
+  {
+    const initial = new Map([[session.id, session], [lead.id, lead]]), pending = new Map();
+    require('./opencode').queueInitial(initial, pending, { [lead.id]: true }, [session.id, lead.id, 'older']);
+    assert.deepEqual([...pending], [[lead.id, 0]]);
+    assert.deepEqual([...initial], [[session.id, session], ['older', null]]);
+  }
+
+  // Late success and failure from a disconnected stream cannot change the new state.
+  {
+    const reads = new Map(), seen = [];
+    let finish, fail;
+    const old = refreshOnce(reads, 'a', () => new Promise(resolve => { finish = resolve; }), assert.fail);
+    assert.equal(refreshOnce(reads, 'a', assert.fail, assert.fail), old);
+    const failed = refreshOnce(reads, 'b', () => new Promise((_, reject) => { fail = reject; }), assert.fail);
+    reads.clear();
+    await refreshOnce(reads, 'a', async () => 'new', a => seen.push(a));
+    finish('old');
+    fail(Error('old'));
+    await Promise.all([old, failed]);
+    assert.deepEqual(seen, ['new']);
+  }
+
+  // Permission and question resolve; a failed idle refresh retries without another event.
+  {
+    const permission = [{}], form = [{ title: 'Which file?' }];
+    const request = async path => ({ data: path.endsWith('/permission') ? permission : path.endsWith('/form') ? form : [] });
+    const read = () => readAgent(session, true, [], request);
+    const waiting = await read();
+    assert.equal(waiting.status, 'waiting');
+    assert.equal(waiting.activity, 'Waiting for permission');
+    permission.pop();
+    assert.equal((await read()).activity, 'Which file?');
+    form.pop();
+    publishOpenCode(await read());
+    const a = agents.get(helper.id), pending = new Map([[session.id, 0]]);
+    assert.equal(a.status, 'working');
+    await refreshPending(pending, async () => { throw Error('offline'); }, unavailableOpenCode, 1);
+    assert.equal(a.status, 'stalled');
+    const recover = async () => publishOpenCode(await readAgent(session, false, [], request));
+    await refreshPending(pending, recover, unavailableOpenCode, 2);
+    assert.equal(a.status, 'stalled');
+    await refreshPending(pending, recover, unavailableOpenCode, 5001);
+    assert.equal(a.status, 'idle');
+    pending.set(session.id, 0);
+    await refreshPending(pending, async () => { throw { stderr: 'HTTP 404 Not Found', stdout: '{"_tag":"SessionNotFoundError"}' }; }, unavailableOpenCode);
+    assert.equal(pending.size, 0);
+    assert(!agents.has(helper.id));
+  }
+
+  // A deleted helper leaves a usable replay. Other failures must reach the caller.
+  {
+    const missing = { stderr: 'HTTP 404 Not Found', stdout: '{"_tag":"SessionNotFoundError"}' };
+    const id = buildAgent(lead).id;
+    publishOpenCode(buildAgent(lead));
+    publishOpenCode(buildAgent(session));
+    assert.equal(eventSession({ type: 'session.deleted', data: { sessionID: session.id } }), session.id);
+    const reads = new Map();
+    let finish;
+    const delayed = refreshOnce(reads, session.id, () => new Promise(resolve => { finish = resolve; }), publishOpenCode);
+    const provider = { connected: true, invalidate: sid => reads.delete(sid), history: async sid => {
+      if (sid === session.id) throw missing;
+      return [{ k: 'tool', child: 'older' }];
+    }, session: async () => { throw missing; } };
+    await assert.rejects(history(id, { ...provider, history: async sid => {
+      if (sid === session.id) throw Error('offline');
+      return [];
+    } }), /offline/);
+    assert(agents.has(helper.id));
+    assert(reads.has(session.id));
+    const replay = await history(id, provider);
+    finish(buildAgent(session));
+    await delayed;
+    assert.deepEqual(replay.agents.map(a => a.id), [id]);
+    assert.match(replay.warning, /deleted/);
+    assert(!agents.has(helper.id));
+    publishOpenCode(buildAgent(session));
+    await assert.rejects(history(helper.id, provider), e => e === missing);
+    assert(!agents.has(helper.id));
+    unavailableOpenCode(lead.id, true);
+    await getPatterns(true, async () => ({ sources: { [id]: [lead, session] }, at: Date.now() }));
+    assert(await loadSession(id, { connected: true, refresh: async s => {
+      if (s === session) throw missing;
+      publishOpenCode(buildAgent(s));
+    } }));
+    assert(!agents.has(helper.id));
+    assert(agents.has(id));
+  }
+
+  // Late responses cannot overwrite a newer replay or a different selection.
+  {
+    const state = { sel: helper.id }, data = { agents: [helper], events: { [helper.id]: [{ k: 'user', t: 1, s: 'new' }] } };
+    let fail, finish;
+    const old = readHistory(state, helper.id, () => new Promise(resolve => { finish = resolve; }));
+    const failed = readHistory(state, helper.id, () => new Promise((resolve, reject) => { fail = reject; }));
+    await readHistory(state, helper.id, async () => data);
+    finish({ agents: [], events: {} });
+    fail(Error('stale'));
+    await Promise.all([old, failed]);
+    assert.equal(state.hist.runs[0].prompt, 'new');
+    assert(!state.hist.error);
+    const leaving = readHistory(state, helper.id, async () => { throw Error('stale'); });
+    state.sel = state.hist = null;
+    await leaving;
+    assert.equal(state.hist, null);
+    const live = { agents: new Map([[helper.id, helper]]), events: new Map(), full: new Set() };
+    const pending = readLive(live, helper.id, async () => ['old']);
+    live.events.set(helper.id, ['new']);
+    await pending;
+    assert.deepEqual(live.events.get(helper.id), ['new']);
+    const deleted = readLive(live, helper.id, async () => ['old']);
+    live.agents.delete(helper.id);
+    live.events.delete(helper.id);
+    await deleted;
+    assert(!live.events.has(helper.id));
+  }
+
+  // Provider churn leaves Claude results available to all waiters without caching stale data.
+  {
+    let scans = 0, finish;
+    const scan = async () => ({ sources: {}, at: Date.now(), count: ++scans });
+    assert.equal((await getPatterns(false, scan)).count, 1);
+    assert.equal((await getPatterns(false, scan)).count, 1);
+    const old = getPatterns(true, () => finish ? scan() : new Promise(resolve => { finish = resolve; }));
+    connectionChanged(true);
+    const next = getPatterns(false, scan);
+    connectionChanged(false);
+    connectionChanged(true);
+    assert.equal(scans, 1);
+    finish({ sources: { 'o:stale': [lead] }, count: 0, claudeOnly: { sources: {}, count: 42 } });
+    assert.equal((await old).count, 42);
+    assert.equal((await next).count, 42);
+    assert.match((await next).warning, /Claude Code only/);
+    assert.equal(await loadSession('o:stale', { connected: true, refresh: assert.fail }), false);
+    assert.equal(scans, 1);
+    assert.equal((await getPatterns(false, scan)).count, 2);
+    connectionChanged(false);
+    assert.equal((await getPatterns(false, scan)).count, 3);
+  }
+
+  // Discovery stays local and disabling it never runs the CLI.
+  {
+    const saved = process.env.PATCHBAY_OPENCODE;
+    let calls = 0;
+    const missing = async () => { calls++; throw Error('missing'); };
+    process.env.PATCHBAY_OPENCODE = '0';
+    assert.equal(await available(missing), false);
+    assert.equal(calls, 0);
+    process.env.PATCHBAY_OPENCODE = '1';
+    assert.equal(await available(missing), false);
+    assert.equal(calls, 1);
+    assert.equal(await available(async () => ({ stdout: 'http://example.org:1234' })), false);
+    if (saved === undefined) delete process.env.PATCHBAY_OPENCODE;
+    else process.env.PATCHBAY_OPENCODE = saved;
+  }
+}
+
+testOpenCode().then(() => console.log(`ok (${agents.size} agents parsed, OpenCode fixtures passed)`));

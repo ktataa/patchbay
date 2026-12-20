@@ -1,7 +1,7 @@
 {
   "name": "patchbay",
   "version": "0.1.0",
-  "description": "A live picture of your Claude Code and Codex agents: who is working, what each is doing, how they relate, and a replay of every run.",
+  "description": "A live picture of your Claude Code, Codex and OpenCode agents: who is working, what each is doing, how they relate, and a replay of every run.",
   "author": "Ahmed Ktata <ahmedktata@icloud.com>",
   "repository": {
     "type": "git",

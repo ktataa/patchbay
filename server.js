@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-// Patchbay: see what your Claude Code and Codex agents are doing, live, and how they relate. Read-only. Zero dependencies.
+// Patchbay: see what your agents are doing, live, and how they relate. Read-only. Zero dependencies.
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -8,6 +8,9 @@ const os = require('os');
 const { Worker } = require('worker_threads');
 const { serverLabel, stopName } = require('./patterns.js');
 const { execFile } = require('child_process');
+const oc = require('./opencode');
+const { clip, oneLine, toolLine } = require('./format');
+let openCode;
 
 const PORT = +process.env.PORT || 4317;
 const HOME = os.homedir();
@@ -31,12 +34,10 @@ const files = new Map();     // transcript path -> { agentId, engine, offset, re
 const agentFile = new Map(); // agent id -> transcript path, to rebuild a session's full history on demand
 
 const now = () => Date.now();
-const clip = (s, n = 4000) => { s = String(s ?? ''); return s.length > n ? s.slice(0, n) + '…' : s; };
-const oneLine = (s, n = 160) => clip(String(s ?? '').replace(/\s+/g, ' ').trim(), n);
 
 const blankAgent = id => ({ id, engine: 'claude', kind: 'session', parentId: null, sid: null, title: '', cwd: '', model: '',
   status: 'idle', activity: '', activityDesc: false, lastTs: 0, tools: 0, ctx: 0, out: 0,
-  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [], 
+  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [],
   // Numbers for the session's vitals: tokens, the context size at which it compacts on its own, cache misses,
   // what was loaded at startup, the cost Claude Code recorded (null until a process of it exits).
   tok: { in: 0, cr: 0, cw: 0, out: 0 }, ctxMax: 0, compactions: 0, misses: 0, start: null, cost: null, effort: '' });
@@ -73,29 +74,27 @@ function flush() {
   if (!clients.size) { dirty.clear(); pendEv.clear(); return; }
   const batch = [];
   for (const id of dirty) { const a = agents.get(id); if (a) batch.push({ op: 'agent', a: summary(a) }); }
-  for (const [id, evs] of pendEv) batch.push({ op: 'ev', id, evs });
+  for (const [id, evs] of pendEv) batch.push({ op: 'ev', id, evs, replace: id.startsWith('o:') });
   dirty.clear(); pendEv.clear();
   if (!batch.length) return;
   const msg = `data: ${JSON.stringify(batch)}\n\n`;
   for (const c of clients) c.write(msg);
 }
+function recent(a, limit) {
+  if (a.events.length <= limit) return a.events;
+  const tail = a.events.slice(-limit);
+  if (a.engine === 'opencode' && !tail.some(e => e.k === 'user')) {
+    const prompt = a.events.findLast(e => e.k === 'user');
+    if (prompt) tail[0] = prompt;
+  }
+  return tail;
+}
 function snapshot() {
   const list = [...agents.values()];
-  return { op: 'snap', agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, a.events.slice(-SNAP_EVENTS).filter(e => e.k !== 'think')])) };
+  return { op: 'snap', openCode: openCode.connected, agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, recent(a, SNAP_EVENTS).filter(e => e.k !== 'think')])) };
 }
 
 // ---------- transcript parsing ----------
-function toolSummary(name, i) {
-  if (!i || typeof i !== 'object') return oneLine(i);
-  if (name === 'Agent' || name === 'Task') return oneLine(`${i.subagent_type || 'agent'}: ${i.description || i.prompt || ''}`);
-  const v = i.command ?? i.cmd ?? i.file_path ?? i.notebook_path ?? i.pattern ?? i.url ?? i.query ?? i.description ?? i.prompt ?? i.skill ?? i.path;
-  return oneLine(Array.isArray(v) ? v.join(' ') : v ?? JSON.stringify(i));
-}
-// Shell calls carry a plain-language description written by the agent: show that, keep the command as detail.
-function toolLine(name, input) {
-  const desc = /^(Bash|PowerShell|Monitor)$/.test(name) && input?.description;
-  return desc ? { s: oneLine(desc), desc: 1, d: clip(input.command, 2000) } : { s: toolSummary(name, input) };
-}
 const blockText = c => typeof c === 'string' ? c : Array.isArray(c) ? c.map(b => b.text ?? (b.type === 'image' ? '[image]' : '')).join('\n') : '';
 const isNoise = s => /^\s*<(system-reminder|local-command|command-name|command-message|command-args)/.test(s) || /^Caveat: /.test(s);
 
@@ -117,7 +116,7 @@ function bgNotice(a, s, ts) {
 }
 
 function setStatus(a, status, activity) {
-  // A helper that finished never resumes: later lines of its transcript cannot make it "working" again.
+  // Late Claude transcript lines can arrive after the lead has marked a helper finished.
   if (a.kind === 'subagent' && (status === 'idle' || a._finished)) status = 'done';
   a.status = status;
   if (activity !== undefined) a.activity = activity;
@@ -321,10 +320,11 @@ function parseCodex(a, d) {
     if (/(function|custom_tool|local_shell)_call$/.test(p.type)) {
       let args = p.arguments ?? p.input ?? p.action;
       try { if (typeof args === 'string') args = JSON.parse(args); } catch {}
-      const name = p.name || 'shell';
+      const name = p.name || 'shell', line = toolLine(name, args);
       a.tools++;
-      pushEv(a, { t: ts, k: 'tool', id: p.call_id || p.id, n: name, s: toolSummary(name, args) });
-      setStatus(a, 'working', `${name}: ${toolSummary(name, args)}`);
+      pushEv(a, { t: ts, k: 'tool', id: p.call_id || p.id, n: name, ...line });
+      setStatus(a, 'working', `${name}: ${line.s}`);
+      a.activityDesc = !!line.desc;
     } else if (/_call_output$/.test(p.type)) {
       const out = typeof p.output === 'string' ? p.output : JSON.stringify(p.output);
       let ok = true; try { ok = (JSON.parse(out).metadata?.exit_code ?? 0) === 0; } catch {}
@@ -590,10 +590,43 @@ function fullEvents(id) {
   if (!tmp) return agents.get(id)?.events || [];
   return tmp.events;
 }
-function history(id) {
+async function history(id, provider = openCode) {
   const list = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
-  return { agents: list.map(({ id, title, kind, parentId, agentType, toolUseId, model }) => ({ id, title, kind, parentId, agentType, toolUseId, model })),
-    events: Object.fromEntries(list.map(a => [a.id, fullEvents(a.id)])) };
+  const events = {};
+  const seen = new Set([id]);
+  const children = new Map();
+  if (id.startsWith('o:')) for (const a of agents.values()) if (a.parentId) {
+    if (!children.has(a.parentId)) children.set(a.parentId, []);
+    children.get(a.parentId).push(a);
+  }
+  let warning;
+  function skipDeleted(err) {
+    if (!oc.sessionMissing(err)) throw err;
+    warning = 'Replay excludes deleted OpenCode helpers.';
+  }
+  for (const a of list) {
+    if (a.engine !== 'opencode') { events[a.id] = fullEvents(a.id); continue; }
+    if (!provider.connected) throw new Error('OpenCode disconnected');
+    try { events[a.id] = await provider.history(a.sid); }
+    catch (err) {
+      if (oc.sessionMissing(err) && agents.get(a.id) === a) unavailableOpenCode(a.sid, true, provider);
+      if (a.id === id) throw err;
+      skipDeleted(err);
+      continue;
+    }
+    for (const child of children.get(a.id) || []) if (!seen.has(child.id)) {
+      seen.add(child.id);
+      list.push(child);
+    }
+    // A long-running session may have started helpers before the live lookback window.
+    for (const e of events[a.id]) if (e.child && !seen.has('o:' + e.child)) {
+      seen.add('o:' + e.child);
+      const s = await provider.session(e.child).catch(skipDeleted);
+      if (s?.parentID === a.sid && !s.fork) list.push(oc.buildAgent(s));
+    }
+  }
+  return { agents: list.filter(a => events[a.id]).map(({ id, engine, title, kind, parentId, agentType, toolUseId, model }) => ({ id, engine, title, kind, parentId, agentType, toolUseId, model })),
+    events, warning };
 }
 
 // ---------- report: a session's numbers, per run and in total (GET /api/report/:id, documented in the README) ----------
@@ -678,7 +711,7 @@ function sections(id, evs, crew, t0, t1) {
 }
 // Only what the transcripts record or what is measured from their timestamps. Totals are left out when the history was cut.
 function report(id) {
-  if (!agents.has(id)) return null;
+  if (!agents.has(id) || id.startsWith('o:')) return null;
   const team = [...agents.values()].filter(a => a.id === id || a.id.startsWith(`${id}/`));
   const full = team.map(a => ({ live: a, p: parseFull(a.id) || { ...a, events: a.events } }));
   const L = full.find(x => x.live.id === id).p, evs = L.events, crewAll = full.filter(x => x.live.id !== id);
@@ -719,23 +752,60 @@ function report(id) {
 }
 
 // ---------- patterns: work your agents keep redoing, from weeks of history (see patterns.js) ----------
-let patterns = null, patternsJob = null, patternFiles = new Map();
-function getPatterns(fresh) {
-  if (patterns && !fresh && now() - patterns.at < 5 * 60e3) return Promise.resolve(patterns);
-  return patternsJob ||= new Promise((resolve, reject) => {
-    const w = new Worker(path.join(__dirname, 'patterns.js'), { workerData: { root: CLAUDE_ROOT, days: PATTERN_DAYS } });
-    w.once('message', r => { patternFiles = new Map(Object.entries(r.files)); delete r.files; resolve(patterns = r); });
+let patterns = null, patternsJob = null, patternSources = new Map(), revision = 0;
+function scanPatterns() {
+  return new Promise((resolve, reject) => {
+    const w = new Worker(path.join(__dirname, 'patterns.js'), { workerData: { root: CLAUDE_ROOT, days: PATTERN_DAYS, openCode: openCode.connected } });
+    w.once('message', resolve);
     w.once('error', reject);
     w.once('exit', code => code && reject(new Error(`the scan stopped (code ${code})`)));
-  }).finally(() => { patternsJob = null; });
+  });
+}
+async function getPatterns(fresh, scan = scanPatterns) {
+  if (patterns && !fresh && now() - patterns.at < 5 * 60e3) return patterns;
+  if (patternsJob) return patternsJob;
+  const start = revision;
+  patternsJob = (async () => {
+    const { claudeOnly, ...combined } = await scan();
+    const stale = start !== revision;
+    const { sources, ...result } = stale && claudeOnly ? claudeOnly : combined;
+    patternSources = new Map(Object.entries(sources));
+    if (stale) result.warning = 'OpenCode changed during the scan. Showing Claude Code only. Select “Read again” to retry.';
+    else patterns = result;
+    return result;
+  })();
+  try { return await patternsJob; }
+  finally { patternsJob = null; }
+}
+function invalidatePatterns(op) {
+  revision++;
+  patterns = null;
+  patternSources.clear();
+  const msg = `data: ${JSON.stringify([op])}\n\n`;
+  for (const c of clients) c.write(msg);
+}
+function connectionChanged(connected) {
+  invalidatePatterns({ op: 'provider', openCode: connected });
 }
 // Patterns point at sessions older than the live window: opening one reads its transcript and its helpers into the view.
-function loadSession(id) {
-  if (agentFile.has(id)) return true;
-  const file = patternFiles.get(id);
-  if (!file || !fs.existsSync(file)) return false;
-  readNew(file, true);
-  const sub = path.join(file.slice(0, -6), 'subagents');
+async function loadSession(id, provider = openCode) {
+  if (agents.has(id)) return true;
+  const source = patternSources.get(id);
+  if (id.startsWith('o:')) {
+    if (!source || !provider.connected) return false;
+    for (const s of source) {
+      try { await provider.refresh(s); }
+      catch (err) {
+        if (!oc.sessionMissing(err)) throw err;
+        unavailableOpenCode(s.id, true, provider);
+        if ('o:' + s.id === id) return false;
+      }
+    }
+    return agents.has(id);
+  }
+  if (!source || !fs.existsSync(source)) return false;
+  readNew(source, true);
+  const sub = path.join(source.slice(0, -6), 'subagents');
   try { for (const f of fs.readdirSync(sub)) if (f.endsWith('.jsonl')) readNew(path.join(sub, f), true); } catch {}
   return agentFile.has(id);
 }
@@ -776,11 +846,19 @@ function route(req, res) {
     return;
   }
   const o = p.match(/^\/api\/session\/(.+)$/);
-  if (o) { const id = decodeURIComponent(o[1]); return loadSession(id) ? send(res, 200, summary(agents.get(id))) : send(res, 404, { error: 'This session is no longer on this computer.' }); }
+  if (o) {
+    const id = decodeURIComponent(o[1]);
+    return loadSession(id).then(ok => ok ? send(res, 200, summary(agents.get(id))) : send(res, 404, { error: 'This session is no longer on this computer.' }),
+      () => send(res, 503, { error: 'Could not load the OpenCode session.' }));
+  }
   const rp = p.match(/^\/api\/report\/(.+)$/);
   if (rp) { const r = report(decodeURIComponent(rp[1])); return r ? send(res, 200, r) : send(res, 404, { error: 'Session not found.' }); }
   const h = p.match(/^\/api\/history\/(.+)$/);
-  if (h) { const id = decodeURIComponent(h[1]); return agents.has(id) ? send(res, 200, history(id)) : send(res, 404, { error: 'Session not found.' }); }
+  if (h) {
+    const id = decodeURIComponent(h[1]);
+    if (!agents.has(id)) return send(res, 404, { error: 'Session not found.' });
+    return history(id).then(r => send(res, 200, r), () => send(res, 503, { error: 'Could not read OpenCode history.' }));
+  }
   const m = p.match(/^\/api\/agents\/(.+)\/events$/);
   if (m) { const a = agents.get(decodeURIComponent(m[1])); return a ? send(res, 200, a.events.filter(e => e.k !== 'think')) : send(res, 404, { error: 'Agent not found.' }); }
   const f = path.join(PUBLIC, p === '/' ? 'index.html' : path.normalize(p).replace(/^([/\\])+/, ''));
@@ -792,7 +870,35 @@ function route(req, res) {
   });
 }
 
+function publishOpenCode(data, initial) {
+  if (initial && agents.has(data.id)) return;
+  const a = ensureAgent(data.id, data);
+  a.tools = null; // The live window cannot give a session total.
+  a.events = recent(a, MAX_EVENTS);
+  if (clients.size) pendEv.set(a.id, a.events);
+}
+
+function unavailableOpenCode(sid, missing, provider = openCode) {
+  if (missing) {
+    provider?.invalidate?.(sid);
+    const id = 'o:' + sid;
+    agents.delete(id);
+    dirty.delete(id);
+    pendEv.delete(id);
+    invalidatePatterns({ op: 'remove', id });
+    return;
+  }
+  for (const a of sid ? [agents.get('o:' + sid)] : agents.values()) {
+    if (a?.engine !== 'opencode') continue;
+    if (!sid && !['working', 'waiting'].includes(a.status) && !Object.keys(a.background).length) continue;
+    a.background = {};
+    setStatus(a, 'stalled', sid ? 'Could not refresh OpenCode; retrying' : 'Lost connection to OpenCode');
+  }
+}
+
 function start() {
+  openCode = oc.watch(LOOKBACK_MS, publishOpenCode, unavailableOpenCode, connectionChanged,
+    () => [...agents.values()].filter(a => a.engine === 'opencode').map(a => a.sid));
   watchRoot(CLAUDE_ROOT, 3);
   watchRoot(CODEX_ROOT, 4);
   readRegistry();
@@ -806,4 +912,6 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolSummary, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB, report, runTimes, serverLabel, readNew };
+module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
+  report, runTimes, serverLabel, readNew,
+  publishOpenCode, unavailableOpenCode, history, loadSession, getPatterns, connectionChanged };

@@ -1,8 +1,8 @@
 # Patchbay
 
-See what your Claude Code agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
+See what your Claude Code, Codex and OpenCode agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
 
-Patchbay is a single Node process with no dependencies. It reads the transcripts Claude Code (and Codex) already write on your computer and shows them in your browser. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward the terminal where a session runs.
+Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward a Claude Code terminal on macOS.
 
 ![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
 
@@ -10,7 +10,7 @@ Patchbay is a single Node process with no dependencies. It reads the transcripts
 
 ## Quick start
 
-You need [Node.js](https://nodejs.org) 20 or later, and Claude Code or Codex sessions on the same computer.
+You need [Node.js](https://nodejs.org) 20 or later, and Claude Code, Codex or OpenCode sessions on the same computer.
 
 ```bash
 git clone https://github.com/ktataa/patchbay.git
@@ -19,6 +19,8 @@ npm start
 ```
 
 Open <http://localhost:4317>. There is nothing to install and no build step.
+
+**OpenCode V2:** Have `opencode` on your `PATH` and open OpenCode as usual. `opencode service status` should show a local `http://127.0.0.1:…` address. Patchbay checks for the service every 15 seconds while disconnected. The CLI handles authentication. No plugin or credentials in Patchbay are needed.
 
 Or run it straight from GitHub, without cloning:
 
@@ -59,13 +61,15 @@ Each agent card shows the context of its last response, and each step in the pan
 
 ![Replaying a run: helpers pop in as they were started, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
 
-**Exactly what happened.** Click any card for the details: an agent's steps in order (click one for the exact command and its output) and its conversation; every call made to a tool; the full command of a process and how it ended.
+**Step details.** Click a card to see an agent's steps and conversation, a tool's calls, or how a process ended. Click a step for its command and output. Long commands and output are clipped with an ellipsis.
+
+**OpenCode live and replay.** Live cards show the latest 16 messages plus the latest prompt, so they omit the session action count. Replay reads the full history, including helpers resumed across prompts.
 
 ![Opening an agent, one of its steps, its Terminal tool and a background command](docs/media/videos/03-details.gif)
 
 **Patterns.** Press **Patterns** (or `P`) to scan your sessions of the last 60 days for work that keeps coming back:
 
-- *Re-learning the project*: scans you keep asking for, files read again in session after session, and whether the project has a `CLAUDE.md`.
+- *Re-learning the project*: scans you keep asking for, files read again in session after session, and when project instructions (`CLAUDE.md`, also `AGENTS.md` for OpenCode) last changed.
 - *What you keep correcting*: follow-ups that set the agent straight ("no…", "actually…", "instead…"), each with what the agent had just said.
 - *Errors that keep coming back*: the same error in several sessions, with the fact the agents are missing.
 - *Prompts you keep sending*: long requests typed again and again, worth turning into a skill or a slash command.
@@ -88,6 +92,7 @@ All optional, as environment variables:
 | `PATTERN_DAYS` | `60` | How far back Patterns looks. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its data, if you moved it. |
 | `CODEX_HOME` | `~/.codex` | Where Codex keeps its data, if you moved it. |
+| `PATCHBAY_OPENCODE` | `1` | Set to `0` to disable OpenCode discovery and all CLI calls. |
 
 ```bash
 PORT=5000 LOOKBACK_HOURS=48 npm start
@@ -100,7 +105,7 @@ Your transcripts hold your prompts, your code and whatever your agents read, so 
 - It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
 - It refuses anything but reads, except **Go to its terminal**, which only Patchbay's own page can ask for. It brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
 - The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
-- It makes no network requests of its own and writes nothing to disk. Your browser only remembers your view (selected session, folded projects, zoom).
+- It makes no network requests of its own and writes nothing to disk. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
 
 Do not expose its port to a network: anyone who can reach it can read your transcripts.
 
@@ -114,7 +119,9 @@ curl -s localhost:4317/api/report/c:<session-id> | jq '.runs[] | {prompt, tokens
 
 ## How it works
 
-`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, parses new transcript lines as they are written, and streams the changes to the page over Server-Sent Events. A session's full history is read on demand when you open it, to build its runs. `patterns.js` scans weeks of history in a worker thread, so the live view never stalls. `public/` is the page: plain HTML, CSS and JavaScript.
+`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, and parses new transcript lines as they are written. `opencode.js` listens to the OpenCode event stream and refreshes recent messages, permissions and questions for sessions that changed.
+
+The server sends changes to the page over Server-Sent Events. Opening a session loads its history to build its runs. `patterns.js` scans weeks of history in a worker thread. `public/` is the page: plain HTML, CSS and JavaScript.
 
 ## Limits
 
@@ -127,30 +134,33 @@ curl -s localhost:4317/api/report/c:<session-id> | jq '.runs[] | {prompt, tokens
   - **tmux:** not supported yet.
 
   macOS may ask once for permission to control Terminal or iTerm2. The list of running sessions is undocumented too.
-- **Codex support is basic.** Codex sessions are listed and followed live, but helpers, background commands and Patterns are Claude Code only.
+- **OpenCode uses the experimental V2 API** (tested with 2.6.4). The live view uses the latest 16 messages plus the latest prompt. Replay and Patterns page through history, which can take time on large projects. Background command details depend on the jobs reported by the service. Session and run reports, Toolbox statistics, offline database access and terminal focus are unavailable for OpenCode.
+- **Codex support is basic.** Codex sessions are listed and followed live, but helpers, background commands and Patterns are available for Claude Code and OpenCode only.
 - **Tested on macOS.** Linux should work (Node 20+ watches folders recursively there too); Windows is untested.
 - **A background command counts as awaited for its first 30 minutes.** A test suite and a dev server look the same in a transcript.
-- **Long sessions:** a session's history is read up to its last 40 MB.
+- **Long sessions:** replay reads the last 40 MB of each Claude Code or Codex transcript. Truncated histories show runs but no session totals. OpenCode history is read in pages from the local service.
 - **Only exact numbers.** Patchbay shows what the transcripts record and what their timestamps measure, nothing estimated. So:
   - **Cost:** only as Claude Code recorded it, when its process last exited. A session still open shows the cost of its work up to then, says how many responses came since, and gives no cost per run. It's the API-price cost, not your subscription bill.
   - **Tokens:** those of the agents' responses. The checks of auto mode and the compactions are not in transcripts.
   - **Time:** from a call to its answer, approval included. What the model does between calls is not named.
-- **Long sessions** (over 40 MB) show their runs but no session totals, since part of their history is not read.
 - **Older Claude Code versions** may not record costs, hooks, approvals or compactions. Patchbay then shows what is there and leaves the rest out.
 
 ## Development
 
 ```bash
-npm test     # parser and Patterns self-checks
+npm test     # transcript, live update, replay and Patterns self-checks
 ```
 
 | File | Role |
 |---|---|
 | `server.js` | Finds and tails transcripts, keeps each agent's state, serves the page and its data. |
+| `opencode.js` | Reads OpenCode V2 sessions, messages, pending requests, jobs and live events. |
+| `format.js` | Formats text, tool calls and command details for the transcript readers. |
+| `public/runs.js` | Groups lead and helper activity by prompt for replay. |
 | `patterns.js` | Reads weeks of history and finds what repeats (runs in a worker thread). |
 | `public/app.js` | The page: sidebar, graph, replay, panel, Patterns. |
 | `public/style.css`, `public/index.html` | Look and layout. |
-| `test.js` | Self-checks on made-up transcripts. |
+| `test.js` | Checks transcript parsing, provider discovery, live refreshes, replay and Patterns with local fixtures. |
 
 There is no framework and no build: edit a file and reload the page (restart `npm start` after changing the server).
 
@@ -158,4 +168,4 @@ There is no framework and no build: edit a file and reload the page (restart `np
 
 MIT, see [LICENSE](LICENSE).
 
-Patchbay is an independent project, not affiliated with Anthropic or OpenAI. Claude Code and Codex are their respective owners' products.
+Patchbay is an independent project, not affiliated with Anthropic, OpenAI or the OpenCode team. Claude Code, Codex and OpenCode are their respective owners’ products.
