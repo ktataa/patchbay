@@ -84,7 +84,7 @@ const ended = a => { const L = leadOf(a); return !!(L?.closedAt && !L.term); };
 function display(a) {
   const L = leadOf(a);
   if (a === L && a.term?.status === 'waiting') return 'waiting';
-  if (a.status !== 'working') return a.status;
+  if (a.status !== 'working') return a.status === 'waiting' && ended(a) ? 'stalled' : a.status;
   if (a.engine === 'opencode') return 'working';
   if (ended(a)) return 'stalled';
   if (Date.now() - a.lastTs < 10 * 60e3) return 'working';
@@ -170,20 +170,25 @@ function fmt(s) {
     : esc(p).replace(/`([^`\n]+)`/g, '<code>$1</code>').replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>')).join('');
 }
 // The last few actions in a list of events, up to moment t.
+// live: the agent's state ('working' or 'waiting') when drawing it now, else false.
 function ticksFrom(evs, n, t = Infinity, live = false) {
-  const res = new Map(), out = [];
-  for (const e of evs) if (e.k === 'tres' && e.t <= t) res.set(e.id, e);
+  const res = new Map(), go = new Map(), out = [];
+  for (const e of evs) if (e.k === 'tres' && e.t <= t) res.set(e.id, e); else if (e.k === 'go' && e.t <= t) go.set(e.id, e.t);
   let first = true;
   for (let i = evs.length - 1; i >= 0 && out.length < n; i--) {
     const e = evs[i];
     if (e.k !== 'tool' || e.t > t) continue;
-    const r = res.get(e.id);
-    out.push({ cls: r ? (r.ok ? 'ok' : 'fail') : first && live ? 'run' : 'ok', text: describe(e.n, e.s, e.desc) });
+    const r = res.get(e.id), open = !r && first && live;
+    // Its run time counts from its recorded start (call-started), so the wait for your OK is not in it.
+    // Not started yet while its agent waits for you: the call is held at your prompt.
+    const cls = r ? (r.ok ? 'ok' : 'fail') : !open ? 'ok' : go.has(e.id) ? 'run' : live === 'waiting' ? 'held' : 'run';
+    out.push({ cls, text: describe(e.n, e.s, e.desc), ...(open && go.has(e.id) && t === Infinity ? { since: go.get(e.id) } : {}) });
     first = false;
   }
   return out.reverse();
 }
-const ticksHtml = items => items.length ? `<ul class="ticks">${items.map(i => `<li class="${i.cls}"><span>${esc(i.text)}</span></li>`).join('')}</ul>` : '';
+const runFor = i => i.since && Date.now() - i.since >= 10e3 ? `<time title="Running since ${clock(i.since)}">${dur(Date.now() - i.since)}</time>` : '';
+const ticksHtml = items => items.length ? `<ul class="ticks">${items.map(i => `<li class="${i.cls}"${i.cls === 'held' ? ' title="Not started: waiting for you in its terminal"' : ''}><span>${esc(i.text)}</span>${runFor(i)}</li>`).join('')}</ul>` : '';
 // Tools are grouped the way you think of them: one node per kind of tool, per agent. Helpers are drawn as agents instead.
 function toolKind(n, s) {
   if (n === 'Agent' || n === 'Task' || n === 'SubagentHandback') return null;
@@ -222,27 +227,30 @@ function toolGroups(evs, t = Infinity) {
 // As they were at time t. A shell command shows from 5 s on, and for a moment after it ends.
 const SHELL = /^(Bash|PowerShell|shell|exec_command|local_shell|container\.exec)$/i;
 function procsOf(evs, t, lingerMs) {
-  const res = new Map(), ends = new Map(), events = new Map(), stops = new Map();
+  const res = new Map(), ends = new Map(), events = new Map(), stops = new Map(), gos = new Map();
   for (const e of evs) {
     if (e.t > t) continue;
     if (e.k === 'tres') res.set(e.id, e);
+    else if (e.k === 'go') gos.set(e.id, e.t);
     else if (e.k === 'bgend') ends.set(e.id, e);
     else if (e.k === 'bgev') { if (!events.has(e.id)) events.set(e.id, []); events.get(e.id).push(e); }
     else if (e.k === 'tool' && e.target && /^(TaskStop|KillShell|KillBash)$/.test(e.n)) stops.set(e.target, e);
   }
+  // A command runs from the start Claude Code recorded, so the wait for your OK is not in its time. Without that
+  // record (older versions, and some calls of a few seconds), the call's own time stands in.
   const out = [];
   for (const e of evs) {
     if (e.k !== 'tool' || e.t > t) continue;
-    const r = res.get(e.id);
+    const r = res.get(e.id), t0 = gos.get(e.id) ?? e.t;
     if (e.bg) {
       const end = ends.get(e.id), stop = r?.task && stops.get(r.task), stopped = stop && res.get(stop.id)?.ok ? res.get(stop.id) : null;
       const status = end ? ({ completed: 'done', failed: 'failed' }[end.status] || 'stopped') : stopped ? 'stopped' : r && !r.ok ? 'failed' : 'running';
-      out.push({ id: e.id, bg: true, monitor: e.n === 'Monitor', title: e.s, cmd: e.d || e.s, t0: e.t, t1: end?.t ?? stopped?.t ?? (r && !r.ok ? r.t : null),
+      out.push({ id: e.id, bg: true, monitor: e.n === 'Monitor', title: e.s, cmd: e.d || e.s, t0, t1: end?.t ?? stopped?.t ?? (r && !r.ok ? r.t : null),
         status, summary: end ? end.s + (end.ev ? ` ${end.ev}` : '') : r && !r.ok ? r.s : '', events: events.get(e.id) || [] });
     } else if (SHELL.test(e.n)) {
       const end = r ? r.t : null;
-      if ((end ?? t) - e.t < 5000 || (end != null && t - end > lingerMs)) continue;
-      out.push({ id: e.id, bg: false, title: e.s, cmd: e.d || e.s, t0: e.t, t1: end, status: end == null ? 'running' : r.ok ? 'done' : 'failed', out: r?.s || '', events: [] });
+      if ((end ?? t) - t0 < 5000 || (end != null && t - end > lingerMs)) continue;
+      out.push({ id: e.id, bg: false, title: e.s, cmd: e.d || e.s, t0, t1: end, status: end == null ? 'running' : r.ok ? 'done' : 'failed', out: r?.s || '', events: [] });
     }
   }
   return out;
@@ -309,11 +317,13 @@ function apply(op) {
     else if (S.sel) { loadFull(S.sel); loadHistory(S.sel); }
     S.graphKey = null;
     invalidate(...ALL);
+    updateTitle();
   } else if (op.op === 'agent') {
     const before = S.agents.get(op.a.id)?.status;
     S.agents.set(op.a.id, op.a);
     if (op.a.id === S.sel && before === 'working' && op.a.status !== 'working') { clearTimeout(S.histT); S.histT = setTimeout(() => loadHistory(S.sel), 1000); }
     soon('side', 'top', 'home');
+    updateTitle();
     if (S.sel && inTree(op.a.id)) soon('canvas', 'panel', 'runs');
   } else if (op.op === 'ev') {
     const previous = S.events.get(op.id) || [];
@@ -541,6 +551,25 @@ function togglePlay() {
 }
 
 // ---------- top bar ----------
+// Since when a session waits for you: Claude Code's own status time, else the question it asked. 0: unknown.
+function waitedSince(a) {
+  if (a.term?.status === 'waiting' && a.term.since) return a.term.since;
+  const evs = S.events.get(a.id) || [];
+  for (let i = evs.length - 1; i >= 0; i--) if (evs[i].k === 'tool') return /^(AskUserQuestion|ExitPlanMode)$/.test(evs[i].n) ? evs[i].t : 0;
+  return 0;
+}
+const waitKey = a => waitedSince(a) || a.lastTs; // the longest wait first
+// In the header: how many sessions wait for you. Each click opens the next one, in order of wait, then starts over.
+const waitingAll = () => [...S.agents.values()].filter(a => isTop(a) && effective(a) === 'waiting').sort((x, y) => waitKey(x) - waitKey(y));
+// Set outside the redraw: browsers pause redraws in a background tab, and that is where the count matters.
+function updateTitle() { const n = waitingAll().length; document.title = n ? `(${n}) Patchbay` : 'Patchbay'; }
+function needsBtn(onHome) {
+  const all = waitingAll();
+  const here = all.findIndex(a => a.id === S.sel), next = all[(here + 1) % all.length];
+  if (onHome || !next || next.id === S.sel) return ''; // none, or only the one you are on
+  const tip = all.map(a => { const t = waitedSince(a); const w = Date.now() - t; return `${a.id === S.sel ? '(open) ' : ''}${title(a)}${t ? `, waiting ${w < 60e3 ? 'under 1 min' : dur(w)}` : ''}`; }).join('\n');
+  return `<button class="needs-btn" data-open="${esc(next.id)}" title="${esc(`Opens ${title(next)}\n\n${tip}`)}"><span class="lamp" data-status="waiting"></span>${all.length} need${all.length === 1 ? 's' : ''} you</button>`;
+}
 function renderTop() {
   dirty.top = false;
   const brand = '<button class="brand" data-act="home" title="All agents"><span class="brand-lamp" id="connLamp"></span>Patchbay</button>';
@@ -548,15 +577,16 @@ function renderTop() {
   const n = S.pat?.data ? ['relearn', 'corrections', 'failures', 'prompts'].reduce((k, x) => k + S.pat.data[x].length, 0) : 0;
   const patBtn = `<button class="ghost" data-act="patterns" title="What your agents keep redoing across sessions (P)">Patterns${n ? ` <span class="n">${n}</span>` : ''}</button>`;
   let html;
+  const needs = needsBtn(S.view !== 'patterns' && !a);
   if (S.view === 'patterns') {
-    html = `${brand}<span class="crumb">/</span><span class="top-title">Patterns</span><span class="grow"></span><span class="meta">Across your sessions of the last ${S.pat?.data?.days || 60} days</span>`;
+    html = `${brand}<span class="crumb">/</span><span class="top-title">Patterns</span><span class="grow"></span><span class="meta">Across your sessions of the last ${S.pat?.data?.days || 60} days</span>${needs}`;
   } else if (a) {
     const team = teamOf(a), busy = [a, ...team].filter(x => display(x) === 'working').length, st = effective(a), r = S.run != null && S.hist?.runs[S.run];
     html = `${brand}<span class="crumb">/</span><span class="top-title" title="${esc(title(a))}">${esc(title(a))}</span>
       ${r ? `<span class="pill replaying"><span class="lamp" data-status="waiting"></span>Replaying the run of ${clock(r.t0)}</span>`
         : `<span class="pill" data-status="${st}"><span class="lamp" data-status="${st}"></span>${team.length ? `Team of ${team.length + 1} agents${busy ? `, ${busy} working` : ''}` : st === 'working' ? 'Working alone' : 'Works alone'}</span>`}
       <span class="grow"></span><span class="meta">${esc(base(a.cwd))}, last active ${ago(a.lastTs)}</span>
-      ${vitals(a)}${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}`;
+      ${vitals(a)}${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}${needs}`;
   } else {
     const working = [...S.agents.values()].filter(isTop).filter(x => effective(x) === 'working').length;
     html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'session')} working right now</span>${patBtn}`;
@@ -572,10 +602,11 @@ function renderSide() {
   const sessions = [...S.agents.values()].filter(isTop).filter(a => !q || `${a.title} ${a.cwd} ${a.lastText}`.toLowerCase().includes(q));
   const recent = sessions.filter(a => ['working', 'waiting'].includes(effective(a)) || Date.now() - a.lastTs < 3 * 3600e3);
   const shown = S.showOlder || q ? sessions : recent;
-  const needs = shown.filter(a => effective(a) === 'waiting');
-  const groups = new Map();
+  const needs = shown.filter(a => effective(a) === 'waiting').sort((x, y) => waitKey(x) - waitKey(y));
+  const groups = new Map(), ids = [];
   for (const a of shown) { if (needs.includes(a)) continue; const k = a.cwd || ''; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
   const row = a => {
+    ids.push(a.id);
     const st = effective(a), team = teamOf(a).length;
     const detail = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
     const sub = [a.engine === 'opencode' && 'OpenCode', detail].filter(Boolean).join(' · ');
@@ -591,7 +622,7 @@ function renderSide() {
   }
   if (!shown.length) html += `<p class="side-empty">${q ? 'No session matches.' : 'No session in the last 3 hours.'}</p>`;
   if (!q && sessions.length > recent.length) html += `<button class="ghost side-more" data-act="older">${S.showOlder ? 'Hide older sessions' : `Show ${plural(sessions.length - recent.length, 'older session')}`}</button>`;
-  S.order = shown.map(a => a.id);
+  S.order = ids; // the rows as drawn, so the arrow keys follow what you see
   const el = $('#sideList');
   if (el._html !== html) { const top = el.scrollTop; el.innerHTML = html; el._html = html; el.scrollTop = top; }
 }
@@ -600,7 +631,7 @@ function renderSide() {
 function renderHome() {
   dirty.home = false;
   const tops = [...S.agents.values()].filter(isTop);
-  const needs = tops.filter(a => effective(a) === 'waiting'), working = tops.filter(a => effective(a) === 'working');
+  const needs = tops.filter(a => effective(a) === 'waiting').sort((x, y) => waitKey(x) - waitKey(y)), working = tops.filter(a => effective(a) === 'working');
   const recent = tops.filter(a => !needs.includes(a) && !working.includes(a) && Date.now() - a.lastTs < 3 * 3600e3).sort((x, y) => y.lastTs - x.lastTs).slice(0, 9);
   const tile = a => { const st = effective(a), team = teamOf(a).length; return `<button class="tile" data-open="${esc(a.id)}" data-status="${st}"><h3><span class="lamp" data-status="${st}"></span>${esc(cut(title(a), 60))}</h3><p>${esc(cut(sentence(a), 140))}</p><span class="meta">${esc(base(a.cwd))}${team ? `, team of ${team + 1}` : ''}, ${ago(a.lastTs)}</span></button>`; };
   const html = `<h1>Your agents</h1><p>Claude Code, Codex and OpenCode sessions on this computer, live. Pick one to see its agents as a graph: who started whom, and what each is doing right now. Every prompt you send becomes a run you can replay.</p>
@@ -835,7 +866,7 @@ function liveVM(x, lead) {
   const kids = (S.kids.get(x.id) || []).length;
   return { id: x.id, lead, title: title(x), status: st, role: lead ? (x.kind === 'subagent' ? 'This helper' : 'Lead agent') : 'Helper',
     sub: st === 'working' && t0 ? `working for ${dur(Date.now() - t0)}` : (STATUS_WORD[st] || st).toLowerCase(),
-    now: sentence(x), items: ticksFrom(evs, 3, Infinity, st === 'working'),
+    now: sentence(x), items: ticksFrom(evs, 3, Infinity, (st === 'working' || st === 'waiting') && st),
     meta: [x.tools != null && plural(x.tools, 'action'), kids ? plural(kids, 'helper') : '', Object.keys(x.background || {}).length ? `${Object.keys(x.background).length} in the background` : '', shortModel(x.model), x.ctx ? `${kfmt(x.ctx)} context` : ''].filter(Boolean) };
 }
 // An agent as it was at moment t of a replay.
@@ -1235,7 +1266,7 @@ document.addEventListener('keydown', e => {
 
 // Elapsed times move with the clock.
 setInterval(() => { const a = S.sel && S.agents.get(S.sel); if (a && !S.replay && effective(a) === 'working') invalidate('canvas'); }, 2000);
-setInterval(() => invalidate('side', 'top', 'home'), 30000);
+setInterval(() => { invalidate('side', 'top', 'home'); updateTitle(); }, 30000);
 new ResizeObserver(() => { if (S.sel) invalidate('canvas'); }).observe(canvasEl);
 
 open(S.sel);

@@ -449,7 +449,7 @@ function watchRoot(root, depth) {
 
 // ---------- running sessions: Claude Code's own list of them ----------
 // Claude Code writes sessions/<pid>.json for each running session (undocumented). Its status says whether the
-// session is busy, idle, or waiting at a prompt in its terminal (a permission request, for one).
+// session is busy, idle, or waiting at a prompt in its terminal (a permission request, for one), and since when.
 let running = new Map(); // agent id -> { pid, status }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
 function readRegistry() {
@@ -459,11 +459,11 @@ function readRegistry() {
   for (const n of names) {
     let d;
     try { d = JSON.parse(fs.readFileSync(path.join(REGISTRY, n), 'utf8')); } catch { return; } // being rewritten: wait for the next pass rather than call it closed
-    if (d && typeof d.sessionId === 'string' && Number.isInteger(d.pid) && alive(d.pid)) seen.set(idFor('claude', d.sessionId), { pid: d.pid, status: String(d.status || '') });
+    if (d && typeof d.sessionId === 'string' && Number.isInteger(d.pid) && alive(d.pid)) seen.set(idFor('claude', d.sessionId), { pid: d.pid, status: String(d.status || ''), since: Number.isFinite(d.statusUpdatedAt) ? d.statusUpdatedAt : 0 });
   }
   for (const [id, r] of seen) {
     const a = agents.get(id);
-    if (a && (a.term?.status !== r.status || a.closedAt)) { a.term = { status: r.status }; a.closedAt = 0; touch(a); }
+    if (a && (a.term?.status !== r.status || a.term?.since !== r.since || a.closedAt)) { a.term = { status: r.status, since: r.since }; a.closedAt = 0; touch(a); }
   }
   for (const id of running.keys()) {
     const a = agents.get(id);
