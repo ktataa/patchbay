@@ -553,7 +553,7 @@ function togglePlay() {
 // ---------- top bar ----------
 // Since when a session waits for you: Claude Code's own status time, else the question it asked. 0: unknown.
 function waitedSince(a) {
-  if (a.term?.status === 'waiting') return a.term.since || 0;
+  if (a.term?.status === 'waiting' && a.term.since) return a.term.since;
   const evs = S.events.get(a.id) || [];
   for (let i = evs.length - 1; i >= 0; i--) if (evs[i].k === 'tool') return /^(AskUserQuestion|ExitPlanMode)$/.test(evs[i].n) ? evs[i].t : 0;
   return 0;
@@ -603,9 +603,10 @@ function renderSide() {
   const recent = sessions.filter(a => ['working', 'waiting'].includes(effective(a)) || Date.now() - a.lastTs < 3 * 3600e3);
   const shown = S.showOlder || q ? sessions : recent;
   const needs = shown.filter(a => effective(a) === 'waiting').sort((x, y) => waitKey(x) - waitKey(y));
-  const groups = new Map();
+  const groups = new Map(), ids = [];
   for (const a of shown) { if (needs.includes(a)) continue; const k = a.cwd || ''; if (!groups.has(k)) groups.set(k, []); groups.get(k).push(a); }
   const row = a => {
+    ids.push(a.id);
     const st = effective(a), team = teamOf(a).length;
     const detail = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
     const sub = [a.engine === 'opencode' && 'OpenCode', detail].filter(Boolean).join(' · ');
@@ -621,7 +622,7 @@ function renderSide() {
   }
   if (!shown.length) html += `<p class="side-empty">${q ? 'No session matches.' : 'No session in the last 3 hours.'}</p>`;
   if (!q && sessions.length > recent.length) html += `<button class="ghost side-more" data-act="older">${S.showOlder ? 'Hide older sessions' : `Show ${plural(sessions.length - recent.length, 'older session')}`}</button>`;
-  S.order = shown.map(a => a.id);
+  S.order = ids; // the rows as drawn, so the arrow keys follow what you see
   const el = $('#sideList');
   if (el._html !== html) { const top = el.scrollTop; el.innerHTML = html; el._html = html; el.scrollTop = top; }
 }
