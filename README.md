@@ -118,7 +118,7 @@ A saved profile opens on its summary: each part with its value ("Internet: Anthr
 
 **What got blocked.** A session run with patchguard shows its profile in the header, with the number of things it was refused. Click it for the list, and for the changes that would open each one: one click puts the change into the profile, for you to review and save.
 
-Profiles are JSON files in `~/.patchguard/profiles`, written for you only (mode 600); you can write them by hand. `patchguard list` lists them and `patchguard show <name>` prints what one opens, with the exact sandbox settings.
+Profiles are JSON files in `~/.patchguard/profiles`, written for you only (mode 600); you can write them by hand. `patchguard list` lists them and `patchguard show <name>` prints what one opens, with the exact sandbox settings. [patchguard/README.md](patchguard/README.md) covers the profile format, where Patchguard keeps its files, its folder's layout, and how to build and release it.
 
 ### The VM engine (macOS, Apple silicon)
 
