@@ -620,9 +620,10 @@ async function testOpenCode() {
   assert.equal(P.validate({ name: 'p', folderAccess: 'weird' }).profile.folderAccess, 'all');
   // What would run on its own later, outside the sandbox, stays locked even with every folder open.
   const ocd = P.toSrt(open, { cwd, home, agent: 'claude', platform: 'darwin', pathDirs: ['/usr/bin', '/Users/sam/.nvm/versions/node/v22/bin'] }).filesystem.denyWrite;
-  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', `${cwd}/.mcp.json`, '/Users/sam/.bashrc', '/Users/sam/.zshrc',
-    '/Users/sam/Library/LaunchAgents', '/Users/sam/.local/bin', '/Users/sam/.nvm/versions/node/v22/bin', '/Users/sam/**/.git/hooks']) assert.ok(ocd.includes(w), w);
-  assert.ok(!ocd.includes('/usr/bin'));
+  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', '/Users/sam/.bashrc', '/Users/sam/.zshrc',
+    '/Users/sam/Library/LaunchAgents', '/Users/sam/.local/bin', '/Users/sam/.nvm/versions/node/v22/bin']) assert.ok(ocd.includes(w), w);
+  // The project, git included, stays the agent's to work with.
+  for (const w of ['/usr/bin', `${cwd}/.mcp.json`, `${cwd}/.claude/settings.json`, '/Users/sam/**/.git/hooks', '/Users/sam/.gitconfig']) assert.ok(!ocd.includes(w), w);
   const p = P.validate({ name: 'x', folderAccess: 'chosen', internetAccess: 'chosen', cliAccess: 'chosen', folders: [{ path: '~/data', write: true }], internet: ['pypi.org'], cli: ['aws'], claude: { extras: 'chosen' } }, home).profile;
   const c = P.toSrt(p, { cwd, home, tmp: '/tmp/pg', agent: 'claude', skillDeny: ['/Users/sam/.agents/skills/s'] }), fsc = c.filesystem;
   // Hidden with chosen folders: the home folders, temp folders, drives, and Claude Code's records of other projects and sessions.
@@ -637,7 +638,7 @@ async function testOpenCode() {
   // Every folder open: Claude Code's records stay as they are.
   assert.ok(P.toSrt(open, { cwd, home, agent: 'claude' }).filesystem.allowWrite.includes('/Users/sam/.claude/projects'));
   assert.ok(!fsc.allowWrite.includes('/Users/sam/.claude') && !fsc.allowWrite.includes('/Users/sam/.claude.json'));
-  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', '/Users/sam/.claude/plugins', `${cwd}/.claude/settings.json`, `${cwd}/.mcp.json`]) assert.ok(fsc.denyWrite.includes(w), w);
+  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', '/Users/sam/.claude/plugins']) assert.ok(fsc.denyWrite.includes(w), w);
   for (const d of ['api.anthropic.com', 'pypi.org', '*.amazonaws.com']) assert.ok(c.network.allowedDomains.includes(d), d);
   assert.ok(!c.network.allowedDomains.includes('mcp-proxy.anthropic.com'));
   assert.equal(c.allowPty, true);
@@ -740,7 +741,11 @@ async function testOpenCode() {
     assert.ok(blocked.includes('curl') && blocked.includes('gh') && blocked.includes('make') && !blocked.includes('git') && !blocked.includes('aws') && !blocked.includes('deploy.sh'));
     assert.deepEqual(P.blockedBins(P.validate({ name: 't' }).profile), []); // all tools: nothing forbidden
     // Node is ticked unless unticked: hooks, plugins and MCP servers run on it.
-    assert.deepEqual(P.validate({ name: 't' }).profile.cli, ['node-nvm']);
+    // What Claude Code needs (git, Node) always runs: never in the list, ticked or blocked.
+    assert.deepEqual(P.validate({ name: 't' }).profile.cli, []);
+    assert.deepEqual(P.validate({ name: 't', cli: ['node-nvm', 'git', 'aws'] }).profile.cli, ['aws']);
+    const none = P.validate({ name: 't', cliAccess: 'chosen', cli: [] }).profile;
+    assert.ok(!P.blockedTools(none).some(r => ['git', 'node'].some(b => r.bins.includes(b))) && P.allowedBins(none).includes('git') && P.allowedBins(none).includes('node'));
     assert.deepEqual(P.validate({ name: 't', cli: [] }).profile.cli, []);
     assert.ok(!P.blockedBins(P.validate({ name: 't', cliAccess: 'chosen' }).profile).includes('node'));
     // The rules go at the end of the sandbox profile, inside its quotes; without that profile, nothing is started.

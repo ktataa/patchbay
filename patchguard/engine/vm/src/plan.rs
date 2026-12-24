@@ -57,7 +57,7 @@ impl Default for Claude {
 pub struct Item { pub name: String, pub dir: String, pub id: String, pub paths: Vec<String> }
 
 #[derive(Deserialize, Debug, Clone)]
-pub struct Recipe { pub id: String, pub bins: Vec<String>, pub read: Vec<String>, pub write: Vec<String>, pub domains: Vec<String>, pub ports: Vec<u16>, #[serde(default)] pub sockets: Vec<String> }
+pub struct Recipe { pub id: String, #[serde(default)] pub always: bool, pub bins: Vec<String>, pub read: Vec<String>, pub write: Vec<String>, pub domains: Vec<String>, pub ports: Vec<u16>, #[serde(default)] pub sockets: Vec<String> }
 pub fn recipes() -> Vec<Recipe> { serde_json::from_str(include_str!("../recipes.json")).expect("recipes.json") }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -89,20 +89,19 @@ pub struct Plan {
     pub home_layer: bool,
     /// Hidden in the VM: an empty folder or file is mounted over each.
     pub hidden: Vec<PathBuf>,
-    /// Read only in the VM, inside a writable share.
+    /// The secret files kept out by name, at any depth of what is shared (`.env`, `*.pem`…): the VM's kernel refuses
+    /// them wherever they are, so no search of the shared folders is needed (none could be complete: a home folder is
+    /// too big).
+    pub patterns: Vec<String>,
+    /// What you keep read only (kept out with "read"), inside a writable share.
     pub locked: Vec<PathBuf>,
     /// Programs masked in the VM (their name, any version suffix).
     pub masked: Vec<String>,
     /// The folders between a writable share and what is locked in it: each one a mount in the VM, so none can be renamed
-    /// (renaming .git and making a new one would leave its locks behind with the old name).
+    /// (renaming one and making a new one in its place would leave the lock behind with the old name).
     pub pinned: Vec<PathBuf>,
-    /// Names that can't be made in the VM, each with its folder (which exists): where git would find settings or hooks
-    /// it doesn't have yet (`commondir` in a .git folder, a missing core.hooksPath folder).
-    pub names: Vec<PathBuf>,
     /// Each share's identity on the Mac (device, inode) when the plan was made.
     pub share_ids: Vec<(PathBuf, u64, u64)>,
-    /// Everything `controls` found before the run (what is locked, and the git repositories): after it, what's new is reported.
-    pub found: Vec<PathBuf>,
     /// Each locked path's identity on the Mac (device, inode) and, for a file, its content in short: a run that replaced
     /// or changed one is reported.
     pub locked_ids: Vec<(PathBuf, u64, u64, Option<u64>)>,
@@ -113,8 +112,7 @@ pub struct Plan {
 }
 
 /// Claude Code's own sites: its API, and the sign-in it renews.
-/// How far a search of a shared folder goes (for secrets, git repositories, editor files): it says so when it stops.
-const WALK_ENTRIES: usize = 300_000;
+/// How deep the copy of a ticked tool's folder goes.
 const WALK_DEPTH: usize = 12;
 /// A ticked tool's folder is copied into its layer when it holds at most this much (a login's cache, not a package cache).
 const SEED_FILES: usize = 2000;
@@ -179,170 +177,13 @@ pub fn expand(p: &str, home: &Path) -> Option<PathBuf> {
     (full.is_absolute() && !full.components().any(|c| c == Component::ParentDir)).then_some(full)
 }
 
-/// `*` and `*.suffix` patterns, the way Patchbay writes them, whatever the letter case (the Mac's disk ignores it).
+/// `*` and `*.suffix` patterns, the way Patchbay writes them, whatever the letter case (the Mac's disk ignores it). The
+/// VM's kernel compares names the same way (kernel/guard.bpf.c).
 fn name_matches(name: &str, pattern: &str) -> bool {
     let (name, pattern) = (name.to_lowercase(), pattern.to_lowercase());
     match pattern.split_once('*') {
         None => name == pattern,
         Some((a, b)) => name.len() >= a.len() + b.len() && name.starts_with(a) && name.ends_with(b),
-    }
-}
-
-/// Files matching the patterns under `root`, without following links. Bounded: a walk that stops early says so.
-fn find(root: &Path, patterns: &[&str], skip: &[PathBuf], out: &mut Vec<PathBuf>) -> bool {
-    let (mut stack, mut seen) = (vec![(root.to_path_buf(), 0usize)], 0usize);
-    while let Some((dir, depth)) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            seen += 1;
-            if seen > WALK_ENTRIES { return false; }
-            let (path, name) = (e.path(), e.file_name().to_string_lossy().into_owned());
-            let Ok(ft) = e.file_type() else { continue };
-            if ft.is_dir() {
-                if depth < WALK_DEPTH && !skip.contains(&path) && !matches!(name.as_str(), "node_modules" | ".git" | "Library" | ".Trash") { stack.push((path, depth + 1)); }
-            } else if patterns.iter().any(|p| name_matches(&name, p)) {
-                out.push(path);
-            }
-        }
-    }
-    true
-}
-
-/// What `controls` finds under a folder.
-#[derive(Default)]
-pub struct Controls {
-    /// What a command on the Mac reads or runs on its own, to lock: git's settings and hooks, and every place they send
-    /// git (commondir, gitdir, an included file, core.hooksPath, a program given by its path); the editor and tool files
-    /// read on opening a folder (.vscode, .devcontainer, .idea, .envrc, .mcp.json, Claude Code's project settings).
-    pub locks: Vec<PathBuf>,
-    /// The git repositories: their .git (a folder, or a file saying where it is), or a bare repository's folder.
-    pub repos: Vec<PathBuf>,
-    /// What git would read if it were there (`commondir` in a .git folder, a missing hooks folder…): a name made by nobody
-    /// during a run (its folder exists).
-    pub names: Vec<PathBuf>,
-    /// False: the walk stopped at its bound, and saw only part of the folder.
-    pub complete: bool,
-}
-
-/// What an editor, direnv or Claude Code on the Mac reads on opening a folder.
-const EDITOR: [&str; 7] = [".vscode", ".devcontainer", ".devcontainer.json", ".idea", ".envrc", ".mcp.json", ".claude"];
-const CLAUDE_FILES: [&str; 3] = ["settings.json", "settings.local.json", "hooks"];
-/// In a git folder (a repository's, a submodule's, a worktree's): where git reads its settings and hooks, or is sent for them.
-const GIT_NAMES: [&str; 5] = ["config", "config.worktree", "hooks", "commondir", "gitdir"];
-
-/// An entry by its name, as the disk looks it up: on a disk that ignores letter case and Unicode forms (APFS by
-/// default), `.VSCode` or `.vſcode` is found as `.vscode`, the way the editor finds it. A link is found, not followed.
-fn probe(dir: &Path, name: &str) -> Option<(PathBuf, std::fs::Metadata)> {
-    let p = dir.join(name);
-    p.symlink_metadata().ok().map(|m| (p, m))
-}
-/// A bare repository: git takes a folder holding HEAD, objects and refs for one, when it runs there.
-fn is_bare(d: &Path) -> bool {
-    probe(d, "HEAD").is_some_and(|(_, m)| m.is_file()) && probe(d, "objects").is_some_and(|(_, m)| m.is_dir()) && probe(d, "refs").is_some_and(|(_, m)| m.is_dir())
-}
-/// The folder a .git file sends git to (`gitdir: <path>`).
-fn gitdir_of(file: &Path) -> Option<PathBuf> {
-    let text = std::fs::read_to_string(file).ok()?;
-    let to = text.lines().next()?.strip_prefix("gitdir:")?.trim();
-    let d = real(&file.parent()?.join(to));
-    d.is_dir().then_some(d)
-}
-/// The first name that doesn't exist on the way to `p`, its folder existing: what can't be made for `p` to appear.
-fn first_missing(p: &Path) -> Option<PathBuf> {
-    let mut cur = p;
-    while let Some(up) = cur.parent() {
-        if up.is_dir() { return Some(cur.to_path_buf()); }
-        cur = up;
-    }
-    None
-}
-
-/// What a command on the Mac would read or run on its own under `root`, at any depth: see `Controls`. Bounded: 300,000
-/// entries, 12 levels; `node_modules` isn't searched.
-pub fn controls(root: &Path, home: &Path) -> Controls {
-    let mut c = Controls { complete: true, ..Default::default() };
-    let (mut stack, mut seen) = (vec![(root.to_path_buf(), 0usize)], 0usize);
-    while let Some((dir, depth)) = stack.pop() {
-        match probe(&dir, ".git") {
-            Some((g, m)) if m.is_dir() => { c.repos.push(g.clone()); git_dir(&g, &dir, home, &mut c); }
-            Some((g, _)) => {
-                c.repos.push(g.clone());
-                c.locks.push(g.clone());
-                if let Some(d) = gitdir_of(&g) { git_dir(&d, &dir, home, &mut c); }
-            }
-            None if is_bare(&dir) => { c.repos.push(dir.clone()); git_dir(&dir, &dir, home, &mut c); }
-            None => {}
-        }
-        for n in EDITOR {
-            let Some((p, m)) = probe(&dir, n) else { continue };
-            if n == ".claude" && m.is_dir() { c.locks.extend(CLAUDE_FILES.iter().filter_map(|f| probe(&p, f)).map(|(q, _)| q)); } else { c.locks.push(p); }
-        }
-        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
-        for e in entries.flatten() {
-            seen += 1;
-            if seen > WALK_ENTRIES { c.complete = false; return c; }
-            let name = e.file_name().to_string_lossy().to_lowercase();
-            if depth < WALK_DEPTH && e.file_type().is_ok_and(|t| t.is_dir()) && !matches!(name.as_str(), ".git" | "node_modules") { stack.push((e.path(), depth + 1)); }
-        }
-    }
-    c
-}
-/// A git folder: in it and in its submodules' and worktrees' folders, the names git reads (locked if there, kept from
-/// being made if not); the main git folder a worktree's sends git to (commondir); what its settings send git to.
-fn git_dir(git: &Path, worktree: &Path, home: &Path, c: &mut Controls) {
-    let (mut stack, mut configs) = (vec![(git.to_path_buf(), 0usize)], vec![]);
-    while let Some((dir, depth)) = stack.pop() {
-        for n in GIT_NAMES {
-            match probe(&dir, n) {
-                Some((p, m)) => { if m.is_file() && n.starts_with("config") { configs.push(p.clone()); } c.locks.push(p); }
-                None => c.names.push(dir.join(n)),
-            }
-        }
-        if depth == 0 {
-            if let Some(common) = std::fs::read_to_string(dir.join("commondir")).ok().map(|t| real(&dir.join(t.trim()))).filter(|d| d.is_dir() && *d != dir) { stack.push((common, 8)); }
-        }
-        for e in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
-            let n = e.file_name().to_string_lossy().to_lowercase();
-            if depth < 8 && e.file_type().is_ok_and(|t| t.is_dir()) && !matches!(n.as_str(), "objects" | "refs" | "logs" | "lfs" | "hooks") { stack.push((e.path(), depth + 1)); }
-        }
-    }
-    for cf in configs { git_targets(&cf, worktree, home, c, 0); }
-}
-/// What a git settings file sends git to, that git reads or runs on its own: an included settings file (read in turn),
-/// the hooks folder (core.hooksPath), a program given by its path (core.fsmonitor, core.editor, an alias starting with
-/// `!`, a filter…). Locked where it exists; where it doesn't, its first missing name can't be made.
-fn git_targets(config: &Path, worktree: &Path, home: &Path, c: &mut Controls, depth: usize) {
-    let Ok(text) = std::fs::read_to_string(config) else { return };
-    let base = config.parent().unwrap_or(Path::new("/"));
-    let mut section = String::new();
-    for raw in text.lines() {
-        let mut line = raw.trim();
-        if line.starts_with('[') {
-            let Some(end) = line.find(']') else { continue };
-            let head = line[1..end].trim();
-            section = head.split(|ch: char| ch.is_whitespace() || ch == '.').next().unwrap_or("").to_lowercase();
-            line = line[end + 1..].trim();
-        }
-        if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
-        let (key, value) = line.split_once('=').map(|(k, v)| (k.trim().to_lowercase(), v.trim().trim_matches('"'))).unwrap_or((line.to_lowercase(), ""));
-        let include = matches!(section.as_str(), "include" | "includeif") && key == "path";
-        let target = match (section.as_str(), key.as_str()) {
-            _ if include => Some(value),
-            ("core", "hookspath") => Some(value),
-            ("core", "fsmonitor" | "editor" | "pager" | "sshcommand" | "askpass") | ("sequence", "editor") | ("diff", "external" | "command" | "textconv")
-            | ("gpg", "program") | ("credential", "helper") | ("filter", "clean" | "smudge" | "process") | ("merge", "driver")
-            | ("difftool" | "mergetool", "cmd" | "path") | ("alias", _) => value.trim_start_matches('!').split_whitespace().next().filter(|w| w.contains('/')),
-            _ => None,
-        };
-        let Some(t) = target.filter(|t| !t.is_empty()) else { continue };
-        let at = if let Some(r) = t.strip_prefix("~/") { home.join(r) } else if Path::new(t).is_absolute() { PathBuf::from(t) } else if include { base.join(t) } else { worktree.join(t) };
-        let at = real(&at);
-        if at.symlink_metadata().is_ok() {
-            if include && depth < 5 && at.is_file() { git_targets(&at, worktree, home, c, depth + 1); }
-            c.locks.push(at);
-        } else if let Some(n) = first_missing(&at) {
-            c.names.push(n);
-        }
     }
 }
 
@@ -419,7 +260,7 @@ fn refuse(path: &Path, write: bool, project: bool, home: &Path, own: &Own) -> Op
 /// With "only the ones I choose": the unticked tools' programs, and your own commands that are off.
 fn masked(p: &Profile, recipes: &[Recipe], cli: &[String], ticked: &[&Recipe]) -> Vec<String> {
     let allowed: Vec<&String> = ticked.iter().flat_map(|r| r.bins.iter()).chain(p.commands.iter().filter(|c| c.on).map(|c| &c.name)).collect();
-    let mut masked: Vec<String> = recipes.iter().filter(|r| !cli.contains(&r.id)).flat_map(|r| r.bins.iter().cloned())
+    let mut masked: Vec<String> = recipes.iter().filter(|r| !r.always && !cli.contains(&r.id)).flat_map(|r| r.bins.iter().cloned())
         .chain(p.commands.iter().filter(|c| !c.on).map(|c| c.name.clone()))
         .filter(|b| !allowed.contains(&b) && !b.is_empty() && b.chars().all(|c| c.is_ascii_alphanumeric() || "._+-".contains(c))).collect();
     masked.sort(); masked.dedup();
@@ -463,9 +304,10 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     let mut plan = Plan::default();
     let all = !matches!(p.folder_access.as_str(), "project" | "chosen");
     let chosen_tools = p.cli_access == "chosen";
-    let cli: Vec<String> = p.cli.clone().unwrap_or_else(|| vec!["node-nvm".into()]);
+    let cli: Vec<String> = p.cli.clone().unwrap_or_default();
     for id in &cli { if !recipes.iter().any(|r| &r.id == id) { return Err(format!("unknown command-line tool \"{id}\" in the profile")); } }
-    let ticked: Vec<&Recipe> = if chosen_tools { recipes.iter().filter(|r| cli.contains(&r.id)).collect() } else { vec![] };
+    // What Claude Code needs (git, Node) always runs, with what it needs (your git name and settings); the rest as ticked.
+    let ticked: Vec<&Recipe> = recipes.iter().filter(|r| r.always || (chosen_tools && cli.contains(&r.id))).collect();
 
     // Folders.
     let mut shares = vec![];
@@ -516,27 +358,18 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
         let Some(q) = expand(&k.path, home).map(|q| real(&q)) else { return Err(format!("\"{}\": write it from / or from ~/.", k.path)) };
         if k.mode == "read" { plan.locked.push(q) } else { hidden.push(q) }
     }
-    let mut patterns = vec![];
     for id in &p.secrets {
         let (paths, pats) = secret_group(id);
         if paths.is_empty() && pats.is_empty() { return Err(format!("unknown secret group \"{id}\" in the profile")); }
         hidden.extend(paths.iter().filter_map(|q| expand(q, home)).map(|q| real(&q)));
-        patterns.extend_from_slice(pats);
+        plan.patterns.extend(pats.iter().map(|x| x.to_lowercase()));
     }
-    if !patterns.is_empty() {
-        let roots: Vec<PathBuf> = plan.shares.iter().map(|s| s.path.clone()).collect();
-        for r in &roots {
-            let inner: Vec<PathBuf> = roots.iter().filter(|x| *x != r && x.starts_with(r)).cloned().collect();
-            if !find(r, &patterns, &inner, &mut hidden) { plan.warnings.push(format!("too many files under {} to look for every secret file: some may stay visible.", r.display())); }
-        }
-    }
-    // Patchguard's own: its data hidden wherever a share holds it (the home folder, with "All folders"); its program read
-    // only (found under a writable share, it is locked below).
+    plan.patterns.sort(); plan.patterns.dedup();
+    // Patchguard's own data (profiles, logs, sign-ins), hidden wherever a share holds it (the home folder, with "All folders").
     hidden.push(own.data.to_path_buf());
-    plan.locked.push(own.program.to_path_buf());
     // A kept-out file isn't copied in at all; a kept-out folder isn't hidden only, its share goes too. A file in a
     // folder the VM can write isn't copied either: an earlier run could have made it a link to any file of the Mac.
-    plan.copies.retain(|c| !hidden.iter().any(|h| c.starts_with(h)));
+    plan.copies.retain(|c| !hidden.iter().any(|h| c.starts_with(h)) && !c.file_name().is_some_and(|n| plan.patterns.iter().any(|p| name_matches(&n.to_string_lossy(), p))));
     plan.layers.retain(|l| !hidden.iter().any(|h| l.starts_with(h)));
     plan.layers.sort(); plan.layers.dedup();
     plan.shares.retain(|s| !hidden.iter().any(|h| s.path.starts_with(h)));
@@ -546,25 +379,10 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     hidden.retain(|q| shared(q, &plan) && q.symlink_metadata().is_ok());
     hidden.sort(); hidden.dedup();
     plan.hidden = hidden;
-    // In each writable folder, what a command on the Mac would run on its own: read only, and every folder on the way to
-    // it pinned, so nothing can be swapped for an unlocked copy.
-    let mut c = Controls::default();
-    for root in &writable {
-        let found = controls(root, home);
-        if !found.complete { plan.warnings.push(format!("too many files under {} to find every git repository and editor setting: some may stay unprotected.", root.display())); }
-        c.locks.extend(found.locks); c.repos.extend(found.repos); c.names.extend(found.names);
-    }
-    // Your git settings for every repository, and what they send git to.
-    for g in [home.join(".gitconfig"), home.join(".config/git/config")] {
-        if g.is_file() { git_targets(&g, home, home, &mut c, 0); c.locks.push(g); }
-    }
-    plan.found.extend(c.repos.iter().chain(c.locks.iter()).cloned());
-    // A link found under a name an editor or git reads: what it leads to is locked.
-    let locked = std::mem::take(&mut plan.locked).into_iter().chain(c.locks.into_iter().map(|q| if q.symlink_metadata().is_ok_and(|m| m.file_type().is_symlink()) { real(&q) } else { q }));
-    // Only where the VM could write: a read-only share can't change anyway.
-    plan.locked = locked.filter(|q| writable.iter().any(|w| q.starts_with(w)) && q.symlink_metadata().is_ok() && !plan.hidden.iter().any(|h| q.starts_with(h))).collect();
-    plan.names = c.names.into_iter().filter(|n| writable.iter().any(|w| n.starts_with(w)) && !plan.hidden.iter().any(|h| n.starts_with(h))).collect();
-    plan.names.sort(); plan.names.dedup();
+    // What you keep read only, inside a folder the VM can write (a read-only share can't change anyway); every folder on
+    // the way to it pinned, so it can't be swapped for a copy without the lock.
+    let locked = std::mem::take(&mut plan.locked);
+    plan.locked = locked.into_iter().filter(|q| writable.iter().any(|w| q.starts_with(w)) && q.symlink_metadata().is_ok() && !plan.hidden.iter().any(|h| q.starts_with(h))).collect();
     plan.locked.sort(); plan.locked.dedup();
     for l in &plan.locked {
         let Some(root) = writable.iter().filter(|w| l.starts_with(w)).max_by_key(|w| w.components().count()) else { continue };
@@ -606,16 +424,16 @@ mod tests {
         let (data, program) = (home.join(".patchguard"), cwd.join("tools/patchguard"));
         let eng = Own { data: &data, program: &program };
         let mk = |j: &str| make(&profile(j), &cwd, &home, &eng, &[4317], &r, &bins());
-        // Defaults: home read only with a layer in the VM, the project writable, git hooks and config locked.
+        // Defaults: home read only with a layer in the VM, the project writable; nothing locked but what the profile says
+        // (git and the project's files stay the agent's to change).
         let p = mk(r#"{"name":"d"}"#).unwrap();
-        assert!(p.home_layer);
+        assert!(p.home_layer && p.locked.is_empty() && p.pinned.is_empty());
         assert_eq!(p.shares, vec![Share { path: home.clone(), write: false }, Share { path: cwd.clone(), write: true }]);
-        assert!(p.locked.contains(&cwd.join(".git/hooks")) && p.locked.contains(&cwd.join(".git/config")));
         assert!(p.net.all_sites && p.net.local_all && p.masked.is_empty() && p.net.closed_ports == vec![4317] && p.forwards.is_empty());
-        // Only this project, secrets kept out: the .env files and keys found in what is shared; nothing outside it.
+        // Only this project, secrets kept out: .env files and keys by name, for the VM's kernel; nothing outside it.
         let p = mk(r#"{"name":"t","folderAccess":"project","secrets":["env","keys","aws"],"internetAccess":"chosen","internet":["pypi.org"]}"#).unwrap();
         assert_eq!(p.shares, vec![Share { path: cwd.clone(), write: true }]);
-        assert!(p.hidden.contains(&cwd.join(".env")) && p.hidden.contains(&cwd.join("src/key.pem")));
+        for x in [".env", ".env.*", "*.pem", "*.key", "id_rsa"] { assert!(p.patterns.contains(&x.to_string()), "{x}"); }
         assert!(!p.hidden.contains(&home.join("other/.env")) && !p.hidden.contains(&home.join(".aws")), "not shared, so not there at all");
         assert!(!p.net.all_sites && p.net.sites.contains(&"pypi.org".to_string()) && p.net.sites.contains(&"api.anthropic.com".to_string()));
         // Chosen folders; a ticked tool brings its settings (a folder shared, a file copied), its port forwarded;
@@ -627,7 +445,11 @@ mod tests {
         assert!(!p.shares.iter().any(|s| s.write && s.path.starts_with(home.join(".aws"))));
         assert!(p.shares.contains(&Share { path: cwd.join("src"), write: true }) && p.shares.contains(&Share { path: cwd.clone(), write: false }));
         assert!(p.copies.contains(&home.join(".gitconfig")) && p.copies.contains(&home.join(".pgpass")));
-        assert!(p.masked.contains(&"node".into()) && p.masked.contains(&"make".into()) && !p.masked.contains(&"aws".into()) && !p.masked.contains(&"git".into()));
+        assert!(p.masked.contains(&"python3".into()) && p.masked.contains(&"make".into()) && !p.masked.contains(&"aws".into()));
+        // What Claude Code needs always runs, ticked or not: git (with your git settings, copied in) and Node.
+        assert!(!p.masked.contains(&"git".into()) && !p.masked.contains(&"node".into()));
+        let n = mk(r#"{"name":"n","folderAccess":"project","cliAccess":"chosen","cli":[]}"#).unwrap();
+        assert!(!n.masked.contains(&"git".into()) && !n.masked.contains(&"node".into()) && n.copies.contains(&home.join(".gitconfig")));
         assert_eq!(p.forwards, vec![3000, 5432]);
         assert!(p.warnings.iter().any(|w| w.starts_with("go isn't in the VM's image")));
         let p = mk(r#"{"name":"k","folderAccess":"chosen","cliAccess":"chosen","cli":["aws"],"secrets":["aws"]}"#).unwrap();
@@ -642,24 +464,13 @@ mod tests {
         let at = |dir: &str, j: &str| make(&profile(j), Path::new(dir), &home, &eng, &[], &r, &bins());
         assert!(at("/opt/proj", r#"{"name":"x"}"#).is_ok() && at("/usr/local/proj", r#"{"name":"x"}"#).is_err() && at("/usr/local/proj", r#"{"name":"x","project":"read"}"#).is_ok());
         assert!(mk(r#"{"name":"x","folderAccess":"chosen","folders":[{"path":"/opt/data","write":true}]}"#).is_err());
-        let p = mk(r#"{"name":"w"}"#).unwrap();
-        assert!(!p.locked.contains(&cwd.join(".vscode")), "not there, so nothing to lock (reported if a run creates it)");
-        // Every git repository, nested ones, submodules and .git files included: settings and hooks locked, the folders on
-        // the way pinned (the project's own root is a share, never pinned).
-        for d in ["proj/sub/inner/.git/hooks", "proj/.git/modules/m/hooks", "proj/sub/wt"] { fs::create_dir_all(home.join(d)).unwrap(); }
-        for f in ["proj/sub/inner/.git/config", "proj/.git/modules/m/config", "proj/sub/wt/.git"] { fs::write(home.join(f), "x").unwrap(); }
-        let p = mk(r#"{"name":"g"}"#).unwrap();
-        for l in ["sub/inner/.git/config", "sub/inner/.git/hooks", ".git/modules/m/config", ".git/modules/m/hooks", "sub/wt/.git", ".git/config", ".git/hooks"] { assert!(p.locked.contains(&cwd.join(l)), "{l}"); }
-        for d in [".git", ".git/modules", ".git/modules/m", "sub", "sub/inner", "sub/inner/.git", "sub/wt"] { assert!(p.pinned.contains(&cwd.join(d)), "{d}"); }
-        assert!(!p.pinned.contains(&cwd) && p.found.contains(&cwd.join("sub/inner/.git")) && p.locked_ids.len() == p.locked.len());
-        // Whatever the letter case, at any depth: a .GIT repository, a .VSCode folder, a .Envrc deep down.
-        for d in ["proj/deep/.GIT/hooks", "proj/deep/a/.VSCode"] { fs::create_dir_all(home.join(d)).unwrap(); }
-        for f in ["proj/deep/.GIT/Config", "proj/deep/a/b.envrc", "proj/deep/a/.Envrc", "proj/deep/.Env.Local"] { fs::write(home.join(f), "x").unwrap(); }
-        let p = mk(r#"{"name":"c","secrets":["env"]}"#).unwrap();
-        // Found by the names an editor and git look up: the disk gives them whatever spelling was used.
-        for l in ["deep/.git/config", "deep/.git/hooks", "deep/a/.vscode", "deep/a/.envrc"] { assert!(p.locked.contains(&cwd.join(l)), "{l}"); }
-        assert!(!p.locked.contains(&cwd.join("deep/a/b.envrc")) && p.hidden.contains(&cwd.join("deep/.Env.Local")));
-        assert!(p.locked_ids.iter().any(|(q, _, _, h)| q == &cwd.join("deep/.git/config") && h.is_some()));
+        // What you keep read only, in a folder the VM can write: locked, the folders on the way pinned (the project's own
+        // root is a share, never pinned), its identity and content noted for the check after the run.
+        fs::create_dir_all(cwd.join("docs/api")).unwrap();
+        fs::write(cwd.join("docs/api/spec.md"), "x").unwrap();
+        let p = mk(r#"{"name":"r","folderAccess":"project","keepOut":[{"path":"~/proj/docs/api/spec.md","mode":"read"},{"path":"~/proj/docs","mode":"read"}]}"#).unwrap();
+        assert!(p.locked.contains(&cwd.join("docs")) && p.locked.contains(&cwd.join("docs/api/spec.md")) && p.pinned.contains(&cwd.join("docs/api")) && !p.pinned.contains(&cwd));
+        assert!(p.locked_ids.len() == p.locked.len() && p.locked_ids.iter().all(|(_, _, _, h)| h.is_some()));
         assert!(mk(r#"{"name":"x","folderAccess":"chosen","folders":[{"path":"rel/x"}]}"#).is_err());
         assert!(mk(r#"{"name":"x","cliAccess":"chosen","cli":["nope"]}"#).is_err());
         assert!(mk(r#"{"name":"x","secrets":["nope"]}"#).is_err());
@@ -670,9 +481,9 @@ mod tests {
                     &firm, r#"{"path":"~/proj/tools/patchguard/x","write":true}"#] {
             assert!(mk(&format!(r#"{{"name":"x","folderAccess":"chosen","folders":[{bad}]}}"#)).is_err(), "{bad}");
         }
-        // Patchguard's own: its data hidden where a share holds it, its program read only in a writable project.
+        // Patchguard's own data, hidden where a share holds it.
         let p = mk(r#"{"name":"d"}"#).unwrap();
-        assert!(p.hidden.contains(&data) && p.locked.contains(&program) && p.pinned.contains(&cwd.join("tools")));
+        assert!(p.hidden.contains(&data));
         // Only the values and keys Patchbay writes: a typo is refused, never read as "everything".
         for bad in [r#"{"name":"x","folderAccess":"Project"}"#, r#"{"name":"x","internetAccess":"chosen-typo"}"#, r#"{"name":"x","keepOut":[{"path":"~/a","mode":"hidden"}]}"#] {
             assert!(mk(bad).is_err(), "{bad}");
@@ -682,22 +493,6 @@ mod tests {
         let nofollow = format!("/.nofollow{}", home.display());
         assert_eq!(real(Path::new(&nofollow)), home);
         assert!(mk(&format!(r#"{{"name":"x","folderAccess":"chosen","folders":[{{"path":"{nofollow}"}}]}}"#)).is_err());
-        // Where git's settings send it: an included file, the hooks folder (core.hooksPath), a program by its path, a
-        // linked worktree's main folder (commondir). Locked where they exist; their names kept from being made otherwise.
-        fs::write(cwd.join(".git/config"), "[core]\n\thooksPath = .husky\n\tfsmonitor = ./tools/watch.sh\n[include]\n\tpath = ../.gitconfig-shared\n[includeIf \"gitdir:~/\"]\n\tpath = ../extra.inc\n[alias]\n\tx = !./scripts/x.sh\n").unwrap();
-        for d in ["proj/.husky", "proj/scripts"] { fs::create_dir_all(home.join(d)).unwrap(); }
-        for f in ["proj/.gitconfig-shared", "proj/scripts/x.sh"] { fs::write(home.join(f), "x").unwrap(); }
-        let p = mk(r#"{"name":"i","folderAccess":"project"}"#).unwrap();
-        for l in [".husky", ".gitconfig-shared", "scripts/x.sh"] { assert!(p.locked.contains(&cwd.join(l)), "{l}"); }
-        for n in ["extra.inc", "tools/watch.sh", ".git/commondir", ".git/config.worktree"] { assert!(p.names.contains(&cwd.join(n)), "{n}"); }
-        // A bare repository, a link under an editor's name, a name the disk folds (ſ is s on APFS): all found.
-        for d in ["proj/bare/objects", "proj/bare/refs", "proj/vs-real", "proj/u"] { fs::create_dir_all(home.join(d)).unwrap(); }
-        fs::write(home.join("proj/bare/HEAD"), "ref: refs/heads/main").unwrap();
-        let _ = std::os::unix::fs::symlink(cwd.join("vs-real"), cwd.join("w/.vscode")).or_else(|_| { fs::create_dir_all(cwd.join("w")).unwrap(); std::os::unix::fs::symlink(cwd.join("vs-real"), cwd.join("w/.vscode")) });
-        fs::create_dir_all(cwd.join("u/.v\u{17f}code")).unwrap();
-        let c = controls(&cwd, &home);
-        assert!(c.repos.contains(&cwd.join("bare")) && c.locks.contains(&cwd.join("w/.vscode")));
-        if cwd.join("u/.vscode").exists() { assert!(c.locks.contains(&cwd.join("u/.vscode")), "the disk folds names: found as the editor finds it"); }
         fs::remove_dir_all(home.parent().unwrap()).unwrap();
     }
 }

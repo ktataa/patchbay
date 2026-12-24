@@ -132,28 +132,39 @@ fn control(console: RawFd) {
 
 /// The file guard (kernel/guard.bpf.c), keyed by each file's and folder's device and inode: a hidden one can't be opened,
 /// a read-only one can't be written, and neither can be renamed, deleted, linked or changed, whatever name reaches it
-/// (the Mac's disk ignores letter case: .ENV is .env there); nothing changes in a locked folder; some names can't be made
-/// in a git folder. The mounts over each path are a first wall; this one holds whatever way reaches the file.
+/// (the Mac's disk ignores letter case: .ENV is .env there); nothing changes in a locked folder; the secret files the
+/// profile keeps out by name are refused anywhere on the shares. The mounts over each path are a first wall; this one
+/// holds whatever way reaches the file.
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct GuardKey { dev: u64, ino: u64 }
 unsafe impl aya::Pod for GuardKey {}
+/// A secret file's name: `pre`, anything, then `suf`; or, `exact`, `pre` alone (guard.bpf.c's struct pattern).
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct NameKey { dev: u64, ino: u64, name: [u8; 32] }
-unsafe impl aya::Pod for NameKey {}
+struct Pattern { used: u8, exact: u8, plen: u8, slen: u8, pre: [u8; 16], suf: [u8; 16] }
+unsafe impl aya::Pod for Pattern {}
+fn pattern(p: &str) -> Option<Pattern> {
+    let (pre, suf, exact) = match p.split_once('*') { Some((a, b)) => (a, b, 0), None => (p, "", 1) };
+    if pre.len() > 16 || suf.len() > 16 || !p.is_ascii() { return None; }
+    let mut x = Pattern { used: 1, exact, plen: pre.len() as u8, slen: suf.len() as u8, pre: [0; 16], suf: [0; 16] };
+    x.pre[..pre.len()].copy_from_slice(&pre.to_ascii_lowercase().into_bytes());
+    x.suf[..suf.len()].copy_from_slice(&suf.to_ascii_lowercase().into_bytes());
+    Some(x)
+}
 const HIDDEN: u8 = 1;
 const READ_ONLY: u8 = 2;
 const LOCKED: u8 = 1;
-const NAMES: u8 = 2;
 
 /// What the file guard is told before it starts (see guard.bpf.c), by identity as the kernel sees it.
 struct Guard {
     /// Files and folders hidden or read only (hidden wins).
     rules: std::collections::BTreeMap<(u64, u64), u8>,
-    /// Folders whose content can't change (LOCKED), or where some names can't be made (NAMES).
+    /// Folders whose content can't change (LOCKED).
     dirs: std::collections::BTreeMap<(u64, u64), u8>,
-    names: std::collections::BTreeSet<(u64, u64, [u8; 32])>,
+    /// Secret files kept out by name on the shares, and the shares' device (the guard looks only there).
+    patterns: Vec<Pattern>,
+    shares_dev: u64,
     /// Other shares' folders, never walked into: Claude Code's private folder is shared on its own, inside Patchguard's
     /// hidden one.
     skip: Vec<(u64, u64)>,
@@ -191,23 +202,7 @@ impl Guard {
             }
         }
     }
-    /// A name that can't be made in its folder (which exists). Longer than 31 bytes or not ASCII: only its folder is
-    /// marked, where non-ASCII names are refused anyway.
-    fn name(&mut self, path: Option<String>) {
-        let Some(path) = path else { return };
-        let p = Path::new(&path);
-        let (Some(dir), Some(n)) = (p.parent(), p.file_name()) else { return };
-        let Ok(m) = fs::symlink_metadata(dir) else { return };
-        if !m.is_dir() { return; }
-        let id = kernel_id(&m);
-        *self.dirs.entry(id).or_insert(0) |= NAMES;
-        let n = n.as_encoded_bytes();
-        if n.len() >= 32 || !n.is_ascii() { return; }
-        let mut key = [0u8; 32];
-        for (i, b) in n.iter().enumerate() { key[i] = b.to_ascii_lowercase(); }
-        self.names.insert((id.0, id.1, key));
-    }
-    fn is_empty(&self) -> bool { self.rules.is_empty() && self.dirs.is_empty() }
+    fn is_empty(&self) -> bool { self.rules.is_empty() && self.dirs.is_empty() && self.patterns.is_empty() }
 }
 
 /// The share a path of the VM is in (the deepest one holding it).
@@ -234,7 +229,11 @@ fn start_guard(g: &Guard) -> Result<aya::Ebpf, String> {
     }
     fill(&mut bpf, "guarded", g.rules.iter().map(|(&(dev, ino), &v)| (GuardKey { dev, ino }, v)))?;
     fill(&mut bpf, "dirs", g.dirs.iter().map(|(&(dev, ino), &v)| (GuardKey { dev, ino }, v)))?;
-    fill(&mut bpf, "names", g.names.iter().map(|&(dev, ino, name)| (NameKey { dev, ino, name }, 1)))?;
+    if g.patterns.len() > 16 { return Err("more than 16 secret patterns".into()); }
+    let mut pats: aya::maps::Array<_, Pattern> = aya::maps::Array::try_from(bpf.map_mut("patterns").ok_or("its table patterns is missing")?).map_err(|e| e.to_string())?;
+    for (i, p) in g.patterns.iter().enumerate() { pats.set(i as u32, p, 0).map_err(|e| e.to_string())?; }
+    let mut dev: aya::maps::Array<_, u64> = aya::maps::Array::try_from(bpf.map_mut("shares_dev").ok_or("its table shares_dev is missing")?).map_err(|e| e.to_string())?;
+    dev.set(0, g.shares_dev, 0).map_err(|e| e.to_string())?;
     Ok(bpf)
 }
 fn fill<K: aya::Pod>(bpf: &mut aya::Ebpf, table: &str, items: impl Iterator<Item = (K, u8)>) -> Result<(), String> {
@@ -282,6 +281,41 @@ unsafe fn become_user(uid: u32, gid: u32, caps: u32) -> std::io::Result<()> {
     for cap in [CAP_DAC_OVERRIDE, CAP_FOWNER] { if caps & (1 << cap) != 0 { libc::prctl(PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, cap as libc::c_ulong, 0, 0); } }
     if libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) != 0 { return Err(std::io::Error::last_os_error()); }
     Ok(())
+}
+
+/// System calls the agent has no use for and Linux exploits often go through, refused (EPERM, as when a feature is
+/// missing, so programs fall back): io_uring, perf events, BPF, userfaultfd, the kernel's keyrings and log, NUMA memory
+/// placement, handles to files by number, mounts and namespaces, modules, kexec, swap, reboot. Close to what Docker's
+/// default filter refuses.
+const REFUSED: [libc::c_long; 41] = [
+    libc::SYS_io_uring_setup, libc::SYS_io_uring_enter, libc::SYS_io_uring_register, libc::SYS_perf_event_open, libc::SYS_bpf,
+    libc::SYS_userfaultfd, libc::SYS_add_key, libc::SYS_request_key, libc::SYS_keyctl, libc::SYS_syslog, libc::SYS_kcmp,
+    libc::SYS_lookup_dcookie, libc::SYS_name_to_handle_at, libc::SYS_open_by_handle_at, libc::SYS_mbind, libc::SYS_set_mempolicy,
+    libc::SYS_get_mempolicy, libc::SYS_migrate_pages, libc::SYS_move_pages, libc::SYS_unshare, libc::SYS_setns, libc::SYS_mount,
+    libc::SYS_umount2, libc::SYS_pivot_root, libc::SYS_fsopen, libc::SYS_fsconfig, libc::SYS_fsmount, libc::SYS_fspick,
+    libc::SYS_open_tree, libc::SYS_move_mount, libc::SYS_mount_setattr, libc::SYS_init_module, libc::SYS_finit_module,
+    libc::SYS_delete_module, libc::SYS_kexec_load, 294 /* kexec_file_load: not in the libc crate for this target */, libc::SYS_swapon, libc::SYS_swapoff, libc::SYS_reboot,
+    libc::SYS_acct, libc::SYS_quotactl,
+];
+#[repr(C)]
+struct SockFilter { code: u16, jt: u8, jf: u8, k: u32 }
+#[repr(C)]
+struct SockFprog { len: u16, filter: *const SockFilter }
+/// The seccomp program (classic BPF): another architecture's calls kill the process; a refused call returns EPERM;
+/// anything else runs.
+fn syscall_filter() -> Vec<SockFilter> {
+    const LOAD: u16 = 0x20; // BPF_LD | BPF_W | BPF_ABS, from struct seccomp_data: nr at 0, arch at 4
+    const JEQ: u16 = 0x15; // BPF_JMP | BPF_JEQ | BPF_K
+    const RET: u16 = 0x06; // BPF_RET | BPF_K
+    const AUDIT_ARCH_AARCH64: u32 = 0xc000_00b7;
+    const ALLOW: u32 = 0x7fff_0000;
+    const ERRNO: u32 = 0x0005_0000;
+    const KILL: u32 = 0x8000_0000;
+    let op = |code, k| SockFilter { code, jt: 0, jf: 0, k };
+    let mut f = vec![op(LOAD, 4), SockFilter { code: JEQ, jt: 1, jf: 0, k: AUDIT_ARCH_AARCH64 }, op(RET, KILL), op(LOAD, 0)];
+    for nr in REFUSED { f.push(SockFilter { code: JEQ, jt: 0, jf: 1, k: nr as u32 }); f.push(op(RET, ERRNO | libc::EPERM as u32)); }
+    f.push(op(RET, ALLOW));
+    f
 }
 
 fn main() {
@@ -360,14 +394,15 @@ fn main() {
     // The real files' identities, before any mask covers their name: what the guard will refuse, under any name. Each
     // as the VM sees it and as it is on the share (under the home folder's layer, they differ). Hidden wins over read only.
     let skip = rc.mounts.iter().filter_map(|m| fs::symlink_metadata(format!("/shares/{}", m.name)).ok()).map(|m| kernel_id(&m)).collect();
-    let mut guard = Guard { rules: Default::default(), dirs: Default::default(), names: Default::default(), skip, budget: 40_000 };
+    let patterns = rc.patterns.iter().map(|p| pattern(p).unwrap_or_else(|| die(&format!("the secret pattern \"{p}\" can't be guarded, so nothing runs")))).collect();
+    let shares_dev = fs::symlink_metadata("/shares").map(|m| kernel_id(&m).0).unwrap_or_else(|e| die(&format!("no shares: {e}")));
+    let mut guard = Guard { rules: Default::default(), dirs: Default::default(), patterns, shares_dev, skip, budget: 40_000 };
     // A folder's content is guarded where the VM could write it: elsewhere its mount is enough.
     let writable = |p: &str| mount_of(&rc, p).is_some_and(|m| m.write);
     for h in &rc.hidden { guard.add(Some(inside(h)), HIDDEN, true); guard.add(on_share(&rc, h), HIDDEN, true); }
     for l in &rc.locked { guard.add(Some(inside(l)), READ_ONLY, writable(l)); guard.add(on_share(&rc, l), READ_ONLY, writable(l)); }
     // The Mac's own file under one the engine copied in (the real ~/.claude.json, under its filtered copy): hidden.
     for f in &rc.files { guard.add(on_share(&rc, &f.guest), HIDDEN, false); }
-    for n in &rc.names { guard.name(Some(inside(n))); guard.name(on_share(&rc, n)); }
 
     // Pinned first: each folder on the way to something locked becomes a mount of its own, which can't be renamed (a
     // renamed .git, replaced by an unlocked copy, would otherwise leave its locks behind). Still writable.
@@ -443,6 +478,9 @@ fn main() {
     let caps = if rc.home_layer { (1 << CAP_DAC_OVERRIDE) | (1 << CAP_FOWNER) } else { 0 };
     let (uid, gid, cols, rows) = (rc.uid, rc.gid, rc.cols, rc.rows);
     let (root, cwd) = (c(ROOT), c(&rc.cwd));
+    // Made before the fork (nothing is allocated after it), installed once the agent is the user: it and everything it
+    // starts keep it. Not installed: the agent doesn't start.
+    let filter = syscall_filter();
     let mut cmd = std::process::Command::new(&rc.argv[0]);
     cmd.args(&rc.argv[1..]).env_clear().envs(rc.env.iter().map(|(k, v)| (k, v)))
         .stdin(console.try_clone().unwrap()).stdout(console.try_clone().unwrap()).stderr(console.try_clone().unwrap());
@@ -454,7 +492,10 @@ fn main() {
             let ws = libc::winsize { ws_row: rows, ws_col: cols, ws_xpixel: 0, ws_ypixel: 0 };
             libc::ioctl(0, libc::TIOCSWINSZ as _, &ws);
             libc::umask(0o022);
-            become_user(uid, gid, caps)
+            become_user(uid, gid, caps)?;
+            let prog = SockFprog { len: filter.len() as u16, filter: filter.as_ptr() };
+            if libc::prctl(libc::PR_SET_SECCOMP, 2 /* SECCOMP_MODE_FILTER */, &prog as *const SockFprog as libc::c_ulong, 0, 0) != 0 { return Err(std::io::Error::last_os_error()); }
+            Ok(())
         });
     }
     let code = match cmd.spawn() {

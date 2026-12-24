@@ -83,8 +83,8 @@ function validate(input, home = HOME) {
     if (!DOMAIN.test(s) || IP.test(s)) { errors.push(`"${s}" isn't a domain, like github.com or *.example.com.`); continue; }
     if (!p.internet.includes(s)) p.internet.push(s);
   }
-  // Node is ticked unless you untick it: Claude Code's hooks, plugins and many MCP servers run on it.
-  for (const id of list(input?.cli ?? ['node-nvm'], 100)) if (BY_ID.has(id) && !p.cli.includes(id)) p.cli.push(id); else if (!BY_ID.has(id)) errors.push(`Unknown tool "${id}".`);
+  // What Claude Code needs (git, Node) always runs and isn't ticked: a profile saved with it ticked loses nothing.
+  for (const id of list(input?.cli ?? [], 100)) if (BY_ID.get(id)?.always) continue; else if (BY_ID.has(id) && !p.cli.includes(id)) p.cli.push(id); else if (!BY_ID.has(id)) errors.push(`Unknown tool "${id}".`);
   for (const c of list(input?.commands, 100)) {
     const name = String(c?.name || '').trim();
     // A program's name, as you would type it: no folder, no spaces.
@@ -117,14 +117,13 @@ function toSrt(p, ctx) {
   const denyRead = new Set(all ? [] : [path.dirname(home)]);
   // For writes, the deny list wins over the allow list, so these hold even inside an allowed folder.
   // Claude Code keeps its sessions in ~/.claude, so the folder itself stays writable where needed, but never what runs code or sets rules.
-  const denyWrite = new Set([DIR, path.join(home, '.claude.json'), path.join(ctx.cwd, '.mcp.json'),
+  // Nothing of the project's own: git (its settings and hooks) and the project's files stay the agent's to work with.
+  const denyWrite = new Set([DIR, path.join(home, '.claude.json'),
     ...['settings.json', 'settings.local.json', 'plugins', 'skills', 'agents', 'commands', 'hooks', 'output-styles', 'CLAUDE.md'].map(f => path.join(home, '.claude', f)),
-    ...['settings.json', 'settings.local.json', 'hooks'].map(f => path.join(ctx.cwd, '.claude', f)),
-    // What runs on its own later, outside the sandbox: shell startup files, login items, git hooks, the programs on your PATH.
+    // What runs on its own later, outside the sandbox: shell startup files, login items, the programs on your PATH.
     ...['.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zprofile', '.zshenv', '.zlogin', '.zlogout', '.config/fish',
-      '.ssh', '.gnupg', '.gitconfig', '.config/git', 'Library/LaunchAgents', '.config/autostart', '.config/systemd', '.local/bin', '.local/share/claude'].map(f => path.join(home, f)),
-    ...(ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)),
-    ...((ctx.platform || process.platform) === 'darwin' ? [path.join(home, '**', '.git', 'hooks')] : [])]);
+      '.ssh', '.gnupg', 'Library/LaunchAgents', '.config/autostart', '.config/systemd', '.local/bin', '.local/share/claude'].map(f => path.join(home, f)),
+    ...(ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep))]);
   if (all || p.project === 'write') write.add(ctx.cwd);
   // Its own temp folder, sockets included (Claude Code talks to itself through one there).
   if (ctx.tmp) { read.add(ctx.tmp); write.add(ctx.tmp); sockets.add(ctx.tmp); }
@@ -142,7 +141,7 @@ function toSrt(p, ctx) {
   // A tool you tick gets what it needs: its settings and logins, sites, ports, sockets. With "all tools", every program may run
   // and gets its installation (Node in ~/.nvm…), nothing more: logins, sites and servers only come with a tick.
   for (const r of RECIPES) {
-    const ticked = p.cliAccess === 'chosen' && p.cli.includes(r.id);
+    const ticked = r.always || (p.cliAccess === 'chosen' && p.cli.includes(r.id));
     if (p.cliAccess === 'all' || ticked) (r.run || []).forEach(s => read.add(x(s)));
     if (!ticked) continue;
     (r.read || []).forEach(s => read.add(x(s)));
@@ -204,12 +203,12 @@ function toSrt(p, ctx) {
 }
 
 // The tools in the list that may not run: with "only the ones I choose", every one not ticked.
-const blockedTools = p => p.cliAccess === 'chosen' ? [...RECIPES.filter(r => r.bins.length && !p.cli.includes(r.id)),
+const blockedTools = p => p.cliAccess === 'chosen' ? [...RECIPES.filter(r => !r.always && r.bins.length && !p.cli.includes(r.id)),
   ...p.commands.filter(c => !c.on).map(c => ({ id: `command:${c.name}`, name: c.name, bins: [c.name] }))] : [];
 
 // Programs, by name: those allowed (ticked tools, your commands that are on), and those that may not run. Two tools can
 // share a program ("git" and "GitHub" both run git): allowed in one, it runs.
-const allowedBins = p => p.cliAccess === 'chosen' ? [...new Set([...p.cli.flatMap(id => BY_ID.get(id)?.bins || []), ...p.commands.filter(c => c.on).map(c => c.name)])] : [];
+const allowedBins = p => p.cliAccess === 'chosen' ? [...new Set([...RECIPES.filter(r => r.always).flatMap(r => r.bins), ...p.cli.flatMap(id => BY_ID.get(id)?.bins || []), ...p.commands.filter(c => c.on).map(c => c.name)])] : [];
 function blockedBins(p) {
   const ok = new Set(allowedBins(p));
   return [...new Set(blockedTools(p).flatMap(t => t.bins))].filter(b => !ok.has(b));

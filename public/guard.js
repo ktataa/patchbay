@@ -16,7 +16,7 @@ function initGuard() {
   el.addEventListener('submit', guardSubmit);
 }
 
-const gBlank = () => ({ name: '', folderAccess: 'all', project: 'write', folders: [], keepOut: [], secrets: [], internetAccess: 'all', internet: [], localAccess: 'all', localPorts: [], cliAccess: 'all', cli: ['node-nvm'], commands: [],
+const gBlank = () => ({ name: '', folderAccess: 'all', project: 'write', folders: [], keepOut: [], secrets: [], internetAccess: 'all', internet: [], localAccess: 'all', localPorts: [], cliAccess: 'all', cli: [], commands: [],
   claude: { extras: 'all', mcp: [], skills: [], plugins: [], builtinSkills: true, toolsOff: [], hooks: false } });
 const gClone = o => JSON.parse(JSON.stringify(o));
 const gDirty = () => S.g.draft && JSON.stringify(S.g.draft) !== S.g.orig;
@@ -279,7 +279,9 @@ function gSection(area, d) {
     const head = choice('cliaccess', d.cliAccess, [['all', 'All tools', 'Every program of the agent\'s Linux environment can run, with the folders, sites and servers this profile opens. Tick a tool to give it its login and sites.'],
       ['chosen', 'Only the ones I choose', 'A tool in this list runs only when ticked, and gets what it needs. Unticked, it can\'t run at all, not even from a script. Programs that aren\'t in the list always run (bash, ls, grep, perl, awk…): the walls are the folders and sites, not this list.']]);
     if (d.cliAccess === 'all') return head;
-    const shown = D.recipes.filter(r => r.installed || S.g.allTools || d.cli.includes(r.id)), hidden = D.recipes.length - shown.length, cats = new Map();
+    // What Claude Code needs (git, Node) always runs: not in the list.
+    const listed = D.recipes.filter(r => !r.always);
+    const shown = listed.filter(r => r.installed || S.g.allTools || d.cli.includes(r.id)), hidden = listed.length - shown.length, cats = new Map();
     for (const r of shown) { if (!cats.has(r.category)) cats.set(r.category, []); cats.get(r.category).push(r); }
     return head + [...cats].map(([cat, rs]) => group(esc(cat), rs.map(r => { const on = d.cli.includes(r.id);
         return check(`data-g="cli" value="${esc(r.id)}"`, on, esc(r.name) + (r.installed ? '' : ` <span class="g-dim">${D.vm ? 'not in the VM yet' : 'not on this computer'}</span>`),

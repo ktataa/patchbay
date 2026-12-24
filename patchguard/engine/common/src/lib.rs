@@ -28,9 +28,9 @@ pub struct RunConf {
     pub home_layer: bool,
     /// Folders in the VM's memory, the user's, at these paths: where a ticked tool writes (its caches, its login's).
     pub layers: Vec<String>,
-    /// Names that can't be made, each with its folder: where git would find settings or hooks it doesn't have yet.
-    pub names: Vec<String>,
     pub hidden: Vec<String>,
+    /// Secret files kept out by name, anywhere on the shares (`.env`, `*.pem`): `prefix*suffix`, or a whole name.
+    pub patterns: Vec<String>,
     /// Folders that become mounts of their own, so they can't be renamed (the way to what is locked).
     pub pinned: Vec<String>,
     pub locked: Vec<String>,

@@ -3,7 +3,8 @@
 // read / write: paths it needs (~ is your home folder). domains: hosts it must reach. ports: local ports it connects to.
 // sockets: Unix sockets it talks to. note: what you should know. warn: what makes it risky.
 // Tools that only work on files (jq, ripgrep, ffmpeg, sqlite…) need no entry: they run on the project as they are.
-// what: what ticking it gives, in a few words.
+// what: what ticking it gives, in a few words. always: Claude Code needs it to work (git; Node, for its hooks, plugins and
+// many MCP servers, and itself when installed with npm): it always runs, with what it needs, and isn't in the list to tick.
 module.exports = [
   { id: 'aws', env: /^AWS_/, name: 'AWS CLI', what: "your AWS login and AWS's servers", category: 'Cloud', bins: ['aws'], read: ['~/.aws'], write: ['~/.aws/sso/cache', '~/.aws/cli/cache'],
     domains: ['*.amazonaws.com', '*.aws.amazon.com', '*.awsapps.com'], note: 'The agent can read the keys in ~/.aws, and send them to AWS only.' },
@@ -12,14 +13,14 @@ module.exports = [
   { id: 'vercel', env: /^VERCEL_/, name: 'Vercel CLI', what: "your Vercel login and Vercel's API", category: 'Cloud', bins: ['vercel'], read: ['~/Library/Application Support/com.vercel.cli', '~/.vercel'],
     domains: ['api.vercel.com', 'vercel.com'], note: 'The agent can read your Vercel token, and send it to Vercel only.' },
 
-  { id: 'git', name: 'git (with your name and settings)', what: "your git name, email and settings", category: 'Code hosting', bins: ['git'], read: ['~/.gitconfig', '~/.config/git'],
+  { id: 'git', always: true, name: 'git (with your name and settings)', what: "your git name, email and settings", category: 'Code hosting', bins: ['git'], read: ['~/.gitconfig', '~/.config/git'],
     note: 'git works on the project without this. It adds your name, email and settings, so commits work.' },
-  { id: 'github', env: /^(GH_|GITHUB_)/, name: 'GitHub (git push, pull, clone)', what: "GitHub over HTTPS: push, pull, clone", category: 'Code hosting', bins: ['git', 'git-credential-osxkeychain'], domains: ['github.com', '*.github.com', '*.githubusercontent.com'],
+  { id: 'github', env: /^(GH_|GITHUB_)/, name: 'GitHub (git push, pull, clone)', what: "GitHub over HTTPS: push, pull, clone", category: 'Code hosting', bins: ['git-credential-osxkeychain'], domains: ['github.com', '*.github.com', '*.githubusercontent.com'],
     note: 'Over HTTPS only: your SSH keys stay hidden. Pushing can send this project\'s code to any GitHub repository you can write to.' },
   { id: 'gh', env: /^(GH_|GITHUB_)/, keychain: true, name: 'GitHub CLI', what: "your GitHub login and GitHub's API", category: 'Code hosting', bins: ['gh'], read: ['~/.config/gh'], domains: ['github.com', 'api.github.com', '*.githubusercontent.com'],
     note: 'The agent can read your GitHub token, and send it to GitHub only.' },
 
-  { id: 'node-nvm', name: 'Node.js', what: "node, and nvm's folder when it comes from nvm", category: 'Languages and packages', bins: ['node'], run: ['~/.nvm'],
+  { id: 'node-nvm', always: true, name: 'Node.js', what: "node, and nvm's folder when it comes from nvm", category: 'Languages and packages', bins: ['node'], run: ['~/.nvm'],
     note: 'Needed when node comes from nvm, including for hooks and MCP servers that run on Node.' },
   { id: 'npm', env: /^(NPM_TOKEN|NODE_AUTH_TOKEN)$|^npm_config_.*(auth|token)/i, name: 'npm and npx', what: "the npm registry and npm's cache", category: 'Languages and packages', bins: ['npm', 'npx'], read: ['~/.npmrc'], write: ['~/.npm'], domains: ['registry.npmjs.org'],
     note: '~/.npmrc can hold a registry token.' },

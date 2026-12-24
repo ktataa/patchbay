@@ -9,11 +9,13 @@ WORKDIR /build
 RUN curl -fsSL https://cdn.kernel.org/pub/linux/kernel/v6.x/linux-${KERNEL_VERSION}.tar.xz | tar -xJ && mv linux-${KERNEL_VERSION} linux
 COPY engine.config /build/engine.config
 WORKDIR /build/linux
-# Every option asked for must end up built in: a dependency missing from engine.config would drop it silently.
+# Every option asked for must end up built in (a dependency missing from engine.config would drop it silently), and
+# every option left out must stay out.
 RUN make ARCH=arm64 allnoconfig && scripts/kconfig/merge_config.sh -m .config /build/engine.config && make ARCH=arm64 olddefconfig \
     && missing=$(for o in $(grep -o '^CONFIG_[A-Z0-9_]*=y' /build/engine.config | cut -d= -f1); do grep -q "^$o=y" .config || echo $o; done) \
     && if [ -n "$missing" ]; then echo "not built in: $missing"; exit 1; fi \
-    && if grep -q "^CONFIG_IPV6_SIT=y" .config; then echo "sit0 still built in"; exit 1; fi
+    && built=$(for o in $(sed -n 's/^# \(CONFIG_[A-Z0-9_]*\) is not set$/\1/p' /build/engine.config); do grep -q "^$o=y" .config && echo $o; done; true) \
+    && if [ -n "$built" ]; then echo "built in, though left out: $built"; exit 1; fi
 RUN make ARCH=arm64 -j"$(nproc)" Image
 # The file guard, compiled for this kernel (its fields are resolved against the kernel's BTF when it is loaded).
 COPY guard.bpf.c hooks.expected /build/

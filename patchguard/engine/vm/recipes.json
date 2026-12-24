@@ -1,6 +1,7 @@
 [
  {
   "id": "aws",
+  "always": false,
   "bins": [
    "aws"
   ],
@@ -21,6 +22,7 @@
  },
  {
   "id": "gcloud",
+  "always": false,
   "bins": [
    "gcloud"
   ],
@@ -39,6 +41,7 @@
  },
  {
   "id": "vercel",
+  "always": false,
   "bins": [
    "vercel"
   ],
@@ -56,6 +59,7 @@
  },
  {
   "id": "git",
+  "always": true,
   "bins": [
    "git"
   ],
@@ -70,8 +74,8 @@
  },
  {
   "id": "github",
+  "always": false,
   "bins": [
-   "git",
    "git-credential-osxkeychain"
   ],
   "read": [],
@@ -86,6 +90,7 @@
  },
  {
   "id": "gh",
+  "always": false,
   "bins": [
    "gh"
   ],
@@ -103,6 +108,7 @@
  },
  {
   "id": "node-nvm",
+  "always": true,
   "bins": [
    "node"
   ],
@@ -114,6 +120,7 @@
  },
  {
   "id": "npm",
+  "always": false,
   "bins": [
    "npm",
    "npx"
@@ -132,6 +139,7 @@
  },
  {
   "id": "pnpm",
+  "always": false,
   "bins": [
    "pnpm"
   ],
@@ -151,6 +159,7 @@
  },
  {
   "id": "yarn",
+  "always": false,
   "bins": [
    "yarn"
   ],
@@ -171,6 +180,7 @@
  },
  {
   "id": "bun",
+  "always": false,
   "bins": [
    "bun"
   ],
@@ -186,6 +196,7 @@
  },
  {
   "id": "python",
+  "always": false,
   "bins": [
    "python3",
    "pip3"
@@ -205,6 +216,7 @@
  },
  {
   "id": "uv",
+  "always": false,
   "bins": [
    "uv"
   ],
@@ -226,6 +238,7 @@
  },
  {
   "id": "cargo",
+  "always": false,
   "bins": [
    "cargo",
    "rustc"
@@ -247,6 +260,7 @@
  },
  {
   "id": "go",
+  "always": false,
   "bins": [
    "go"
   ],
@@ -268,6 +282,7 @@
  },
  {
   "id": "docker",
+  "always": false,
   "bins": [
    "docker",
    "docker-credential-osxkeychain",
@@ -286,6 +301,7 @@
  },
  {
   "id": "kubectl",
+  "always": false,
   "bins": [
    "kubectl"
   ],
@@ -299,6 +315,7 @@
  },
  {
   "id": "terraform",
+  "always": false,
   "bins": [
    "terraform"
   ],
@@ -317,6 +334,7 @@
  },
  {
   "id": "postgres",
+  "always": false,
   "bins": [
    "psql"
   ],
@@ -333,6 +351,7 @@
  },
  {
   "id": "redis",
+  "always": false,
   "bins": [
    "redis-cli"
   ],
@@ -346,6 +365,7 @@
  },
  {
   "id": "curl",
+  "always": false,
   "bins": [
    "curl",
    "wget"
@@ -358,6 +378,7 @@
  },
  {
   "id": "ssh",
+  "always": false,
   "bins": [
    "ssh",
    "scp",
@@ -373,6 +394,7 @@
  },
  {
   "id": "shell",
+  "always": false,
   "bins": [],
   "read": [
    "~/.zshrc",

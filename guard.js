@@ -84,9 +84,9 @@ function everywhereDir() {
   if (!emptyDir || !fs.existsSync(emptyDir)) emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patchbay-everywhere-'));
   return emptyDir;
 }
-// An MCP server of yours starts inside the sandbox: one launched with npx from Node in your home folder needs that Node,
-// and the npm registry to fetch its package. Read from its settings, to say so where you choose it.
-const NEEDS = { npx: ['node-nvm', 'npm'], node: ['node-nvm'], bunx: ['bun'], bun: ['bun'], uvx: ['uv'], uv: ['uv'] };
+// An MCP server of yours starts inside the sandbox: one launched with npx needs npm (Node itself always runs). Read from its
+// settings, to say so where you choose it.
+const NEEDS = { npx: ['npm'], bunx: ['bun'], bun: ['bun'], uvx: ['uv'], uv: ['uv'] };
 function withNeeds(inv, cwd) {
   let cfg = {}, file = {};
   try { cfg = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || HOME, '.claude.json'), 'utf8')); } catch {}
@@ -95,7 +95,7 @@ function withNeeds(inv, cwd) {
   for (const m of inv.mcp) {
     const cmd = conf[m.name]?.command, bin = cmd && path.basename(String(cmd)), at = bin && (String(cmd).includes('/') ? String(cmd) : which(bin));
     // Only what lives in your home folder is hidden by default; elsewhere (/usr, /opt) it can already be read.
-    m.needs = bin && NEEDS[bin] ? NEEDS[bin].filter(id => id !== 'node-nvm' || (at && at.startsWith(path.join(HOME, '.nvm')))) : [];
+    m.needs = bin && NEEDS[bin] ? NEEDS[bin] : [];
     if (bin) m.runs = bin;
   }
   return inv;

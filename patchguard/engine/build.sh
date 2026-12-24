@@ -5,7 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 
 # The tool list, from Patchbay's (patchguard/recipes.js), so the two never differ.
-node -e "const R = require('../recipes'); require('fs').writeFileSync('vm/recipes.json', JSON.stringify(R.map(r => ({ id: r.id, bins: r.bins || [], read: r.read || [], write: r.write || [], domains: r.domains || [], ports: r.ports || [], sockets: r.sockets || [] })), null, 1) + '\\n')"
+node -e "const R = require('../recipes'); require('fs').writeFileSync('vm/recipes.json', JSON.stringify(R.map(r => ({ id: r.id, always: !!r.always, bins: r.bins || [], read: r.read || [], write: r.write || [], domains: r.domains || [], ports: r.ports || [], sockets: r.sockets || [] })), null, 1) + '\\n')"
 
 cargo build --release -p pg-init --target aarch64-unknown-linux-musl
 cargo build --release -p pg-vm
