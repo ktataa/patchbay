@@ -1,0 +1,53 @@
+# Patchguard's engine: the guest (kernel, base image, the VM's first program) built on ARM64 Linux, the engine on a Mac.
+# The guest files are what every machine runs, so they are built here, the same way each time, with their checksums.
+name: patchguard-engine
+on:
+  push:
+    paths: ['patchguard/engine/**', 'patchguard/recipes.js']
+  pull_request:
+    paths: ['patchguard/engine/**', 'patchguard/recipes.js']
+  workflow_dispatch:
+
+jobs:
+  guest:
+    runs-on: ubuntu-24.04-arm
+    defaults:
+      run:
+        working-directory: patchguard/engine
+    steps:
+      - uses: actions/checkout@v4
+      - name: The VM's first program, tested on Linux
+        run: cargo test -p pg-init
+      - name: Kernel
+        run: docker build --output kernel/out kernel
+      - name: Base image
+        run: docker build --output image/out image
+      - name: Checksums
+        run: sha256sum kernel/out/Image kernel/out/guard.bpf.o image/out/rootfs.squashfs | tee SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patchguard-guest
+          path: |
+            patchguard/engine/kernel/out/Image
+            patchguard/engine/kernel/out/guard.bpf.o
+            patchguard/engine/image/out/rootfs.squashfs
+            patchguard/engine/SHA256SUMS
+
+  engine:
+    runs-on: macos-14
+    defaults:
+      run:
+        working-directory: patchguard/engine
+    steps:
+      - uses: actions/checkout@v4
+      - run: rustup target add aarch64-unknown-linux-musl
+      - name: Tests (profile translation, proxy decisions)
+        run: cargo test -p pg-vm
+      - name: Build
+        run: ./build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patchguard-engine-macos-arm64
+          path: |
+            patchguard/engine/target/release/pg-vm
+            patchguard/engine/target/initrd.cpio

@@ -1,0 +1,390 @@
+[
+ {
+  "id": "aws",
+  "bins": [
+   "aws"
+  ],
+  "read": [
+   "~/.aws"
+  ],
+  "write": [
+   "~/.aws/sso/cache",
+   "~/.aws/cli/cache"
+  ],
+  "domains": [
+   "*.amazonaws.com",
+   "*.aws.amazon.com",
+   "*.awsapps.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "gcloud",
+  "bins": [
+   "gcloud"
+  ],
+  "read": [
+   "~/.config/gcloud"
+  ],
+  "write": [
+   "~/.config/gcloud"
+  ],
+  "domains": [
+   "*.googleapis.com",
+   "accounts.google.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "vercel",
+  "bins": [
+   "vercel"
+  ],
+  "read": [
+   "~/Library/Application Support/com.vercel.cli",
+   "~/.vercel"
+  ],
+  "write": [],
+  "domains": [
+   "api.vercel.com",
+   "vercel.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "git",
+  "bins": [
+   "git"
+  ],
+  "read": [
+   "~/.gitconfig",
+   "~/.config/git"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "github",
+  "bins": [
+   "git",
+   "git-credential-osxkeychain"
+  ],
+  "read": [],
+  "write": [],
+  "domains": [
+   "github.com",
+   "*.github.com",
+   "*.githubusercontent.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "gh",
+  "bins": [
+   "gh"
+  ],
+  "read": [
+   "~/.config/gh"
+  ],
+  "write": [],
+  "domains": [
+   "github.com",
+   "api.github.com",
+   "*.githubusercontent.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "node-nvm",
+  "bins": [
+   "node"
+  ],
+  "read": [],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "npm",
+  "bins": [
+   "npm",
+   "npx"
+  ],
+  "read": [
+   "~/.npmrc"
+  ],
+  "write": [
+   "~/.npm"
+  ],
+  "domains": [
+   "registry.npmjs.org"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "pnpm",
+  "bins": [
+   "pnpm"
+  ],
+  "read": [
+   "~/.npmrc",
+   "~/Library/pnpm"
+  ],
+  "write": [
+   "~/Library/pnpm/store",
+   "~/Library/Caches/pnpm"
+  ],
+  "domains": [
+   "registry.npmjs.org"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "yarn",
+  "bins": [
+   "yarn"
+  ],
+  "read": [
+   "~/.yarnrc",
+   "~/.yarnrc.yml"
+  ],
+  "write": [
+   "~/.yarn",
+   "~/Library/Caches/Yarn"
+  ],
+  "domains": [
+   "registry.yarnpkg.com",
+   "registry.npmjs.org"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "bun",
+  "bins": [
+   "bun"
+  ],
+  "read": [],
+  "write": [
+   "~/.bun/install/cache"
+  ],
+  "domains": [
+   "registry.npmjs.org"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "python",
+  "bins": [
+   "python3",
+   "pip3"
+  ],
+  "read": [
+   "~/.config/pip"
+  ],
+  "write": [
+   "~/Library/Caches/pip"
+  ],
+  "domains": [
+   "pypi.org",
+   "files.pythonhosted.org"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "uv",
+  "bins": [
+   "uv"
+  ],
+  "read": [
+   "~/.config/uv"
+  ],
+  "write": [
+   "~/.cache/uv",
+   "~/.local/share/uv"
+  ],
+  "domains": [
+   "pypi.org",
+   "files.pythonhosted.org",
+   "github.com",
+   "objects.githubusercontent.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "cargo",
+  "bins": [
+   "cargo",
+   "rustc"
+  ],
+  "read": [
+   "~/.cargo"
+  ],
+  "write": [
+   "~/.cargo/registry",
+   "~/.cargo/git"
+  ],
+  "domains": [
+   "crates.io",
+   "index.crates.io",
+   "static.crates.io"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "go",
+  "bins": [
+   "go"
+  ],
+  "read": [
+   "~/go",
+   "~/Library/Application Support/go"
+  ],
+  "write": [
+   "~/go/pkg/mod",
+   "~/Library/Caches/go-build"
+  ],
+  "domains": [
+   "proxy.golang.org",
+   "sum.golang.org",
+   "storage.googleapis.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "docker",
+  "bins": [
+   "docker",
+   "docker-credential-osxkeychain",
+   "docker-credential-desktop"
+  ],
+  "read": [
+   "~/.docker"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": [
+   "/var/run/docker.sock",
+   "~/.docker/run/docker.sock"
+  ]
+ },
+ {
+  "id": "kubectl",
+  "bins": [
+   "kubectl"
+  ],
+  "read": [
+   "~/.kube"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "terraform",
+  "bins": [
+   "terraform"
+  ],
+  "read": [
+   "~/.terraform.d"
+  ],
+  "write": [
+   "~/.terraform.d/plugin-cache"
+  ],
+  "domains": [
+   "registry.terraform.io",
+   "releases.hashicorp.com"
+  ],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "postgres",
+  "bins": [
+   "psql"
+  ],
+  "read": [
+   "~/.pgpass",
+   "~/.psqlrc"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [
+   5432
+  ],
+  "sockets": []
+ },
+ {
+  "id": "redis",
+  "bins": [
+   "redis-cli"
+  ],
+  "read": [],
+  "write": [],
+  "domains": [],
+  "ports": [
+   6379
+  ],
+  "sockets": []
+ },
+ {
+  "id": "curl",
+  "bins": [
+   "curl",
+   "wget"
+  ],
+  "read": [],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "ssh",
+  "bins": [
+   "ssh",
+   "scp",
+   "rsync"
+  ],
+  "read": [
+   "~/.ssh"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ },
+ {
+  "id": "shell",
+  "bins": [],
+  "read": [
+   "~/.zshrc",
+   "~/.zprofile",
+   "~/.zshenv",
+   "~/.bashrc",
+   "~/.bash_profile",
+   "~/.profile"
+  ],
+  "write": [],
+  "domains": [],
+  "ports": [],
+  "sockets": []
+ }
+]

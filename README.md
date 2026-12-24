@@ -2,7 +2,7 @@
 
 See what your Claude Code, Codex and OpenCode agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
 
-Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward a Claude Code terminal on macOS.
+Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never stops or changes an agent's work, and nothing leaves your machine. Beyond reading, it does three things, each only when you click: bring forward a Claude Code terminal on macOS, save the [Patchguard](#patchguard-run-an-agent-in-a-sandbox) profiles you compose, and ask Claude Code for its list of tools, MCP servers, skills and plugins.
 
 ![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
 
@@ -81,6 +81,75 @@ Every line is evidence: click it to open that session and replay the moment it h
 
 **Keys:** `P` patterns, `R` session report, `↑` `↓` sessions, `[` `]` previous and next run, `Space` play or pause, `F` fit, `+` `-` zoom, `Esc` close or go back.
 
+## Patchguard: run an agent in a sandbox
+
+Patchguard lets you choose what an agent may touch, then run it locked to exactly that. Create a profile in Patchbay (**Patchguard** in the header, or <kbd>G</kbd>) in three steps: its name, what it may touch on the computer, and what it gets from Claude Code. Then run it from a project's folder:
+
+```bash
+patchguard claude --profile docs-only
+```
+
+On a Mac with Apple silicon, the agent runs in its own small Linux virtual machine, where nothing of your Mac exists but what the profile shares (the VM engine, below). Until the VM engine is set up, `patchguard` refuses to start and says what is missing; it never falls back on its own. `PATCHGUARD_ENGINE=native` asks for the operating system's own sandbox on the Mac instead, with weaker walls (the native sandbox, further down). It works with any command too: `patchguard bash --profile docs-only` opens a guarded shell.
+
+**Setup, once**, on a Mac with Apple silicon and macOS 13 or later (Rust, Node and, for the engine's first build only, Docker):
+
+```bash
+cd patchguard && npm install && npm link    # the patchguard command
+engine/setup.sh                             # the VM engine: its kernel and base image (Docker, a few minutes), then the engine (Rust)
+engine/tests/e2e.sh                         # optional: boots real VMs and checks every guarantee below (about two minutes)
+```
+
+**What a profile opens.** By default, what Claude Code has out of the box: every folder in your home, every site, every server on this computer, every program, and every MCP server, skill and plugin. Then you narrow what you want, each with **Only the ones I choose**:
+
+- **Folders**: **Only this project** (the folder you run `patchguard` in, nothing else), or that project plus the folders you add, read only or read and write. You pick them by clicking through your home folder (with shortcuts to your projects, Desktop, Documents and Downloads); Patchbay lists names only, never contents, and nothing outside your home.
+- **Keep out**, even inside what's open: ready-made groups of secrets (`.env` files, private keys, `~/.ssh`, `~/.aws`, cloud logins, GPG keys), and any file or folder you pick, hidden or read only. What you keep out wins over a tool you tick that would need it, and Patchbay says so.
+- **Sites** the agent may reach.
+- **This computer**: servers running on your Mac (a dev server, a local database): all of them, or **Only the ports I choose**.
+- **Command-line tools**: **All tools**, or **Only the ones I choose**: then a tool from the list (AWS CLI, git, npm…) runs only when ticked, and gets what it needs (its login, settings and sites); unticked, it can't run. Add your own commands by name, allowed or not. Programs that aren't in the list always run (bash, ls, grep, perl, awk…): the list decides which tools and logins the agent has, while the walls are the folders and sites.
+- **Claude Code**: **All of them** (every MCP server, skill and plugin it has, now and later), or **Only the ones I choose**: you add MCP servers, skills and plugins from a searchable list; a plugin brings its own skills and servers; anything you didn't add stays off, including what you install later. Built-in tools, built-in skills and hooks are under **More**.
+
+Patchbay reads Claude Code's list with `claude -p /cost`, answered by Claude Code itself: no model call, no session saved. An MCP server that runs with `npx` or `uvx` from your home folder says which command-line tools it needs.
+
+A saved profile opens on its summary: each part with its value ("Internet: Anthropic only", "Skills: 2 off"), and how to run it. **Edit** goes back through the steps.
+
+**Claude Code knows it's guarded.** patchguard adds one note to its system prompt: a refusal comes from this sandbox, so it shouldn't try to get around it and should tell you what was refused. Your own `--append-system-prompt` still applies, after the note.
+
+**What got blocked.** A session run with patchguard shows its profile in the header, with the number of things it was refused. Click it for the list, and for the changes that would open each one: one click puts the change into the profile, for you to review and save.
+
+Profiles are JSON files in `~/.patchguard/profiles`, written for you only (mode 600); you can write them by hand. `patchguard list` lists them and `patchguard show <name>` prints what one opens, with the exact sandbox settings.
+
+### The VM engine (macOS, Apple silicon)
+
+Starting and stopping the VM takes under half a second. What the VM engine guarantees, each checked from inside a VM by `tests/e2e.sh`:
+
+- **The network**: the VM has no network device. Its only way out is the engine's proxy, which applies the profile's sites and refuses this computer in every spelling (`localhost`, `127.1`, IPv4 in IPv6, your network addresses, cloud metadata), names that lead there included. Your Mac's servers are at `host.patchguard.internal` when **This computer** opens them; a ticked tool's port (PostgreSQL's 5432) and the ports you open are at `localhost` too. Patchbay's port, never. A plain `http://` request reaches only the site that was checked: one request per connection, its `Host` set to that site.
+- **Folders**: shared at the same path as on your Mac, read only where the profile says (enforced on the Mac's side). With **All folders**, your home folder is read only and what the agent writes outside the project stays in the VM, gone when it stops; Desktop, Documents and Downloads are shared on their own so macOS's privacy protection lets them through. Kept-out files and folders are covered by empty mounts. What a command on your Mac would run on its own is read only, at any depth and under any spelling your Mac's disk accepts: the settings and hooks of every git repository found (nested ones, submodules, linked worktrees and bare repositories included) and every place they send git (`commondir`, an included settings file, `core.hooksPath`, a program given by its path, such as `core.fsmonitor`), `.vscode`, `.devcontainer`, `.envrc`, a project's Claude Code settings and `.mcp.json`. Where git would read a name it doesn't have yet (a `.git/commondir`, a missing `core.hooksPath` folder), that name can't be made. The folders on the way to all this can't be renamed, so they can't be swapped for an unlocked copy. The VM's kernel guards each kept-out and read-only file and folder by what it is, not by its name: your Mac's disk ignores letter case and Unicode forms, so `.ENV`, `.git/CONFIG` or `.git/conﬁg` is another name for the same file, and it is refused too (opening, changing, renaming, deleting, linking, adding to a read-only folder). git works as usual in the project, but for what writes its settings (saving an upstream branch, for one). When the run ends, `patchguard` checks on the Mac's side that none of this was replaced or changed, and says so if a run created a git repository or one of those files (as a link, or under another spelling, too). Patchguard's own folder (`~/.patchguard`: profiles, logs, sign-ins) is never shared, and its program never writable. A profile's paths are checked as the disk names the folder they lead to (links followed, letter case as stored, none of macOS's other names such as `/System/Volumes/Data/…` or `/.nofollow/…`), and a setting `patchguard` doesn't know stops the run instead of opening anything. A run doesn't start while another can write a folder holding one of its shared folders: swapped for a link as the VM starts, it would be another folder.
+- **The agent**: it runs as you, never as root, with no setuid program in the image, no way to gain privileges (`no_new_privs`), only ordinary devices in `/dev` and the kernel's controls read only. Unticked tools are masked by empty files it can't change. A ticked tool gets its settings and login read only; where it writes (its caches, its login's refreshed token), it gets a folder in the VM's memory that starts with a copy of your Mac's (each file copied only if it is still the one checked): nothing it writes there reaches your Mac.
+- **Claude Code**: a private `~/.claude` per profile, with copies of your settings, and your agents, commands, plugins and hooks read only; skills and MCP servers: all of them, or only those the profile chooses. Its sessions stay in that private folder, never in your real `~/.claude`: one written in the VM can't be resumed outside it by mistake (`claude -c` on the Mac doesn't see it), and Patchbay shows them. `~/.claude.json` comes without your other projects. Its sign-in is copied from your keychain, refreshed when your Mac renews it, and erased when the profile's last run ends. Nothing in the VM can write to your keychain.
+
+Limits of the VM engine so far: macOS on Apple silicon only (Linux with KVM comes next); a claude.ai connector can't be chosen alone yet (choose **All of them**); iCloud Drive isn't shared; tools the base image doesn't have (Go, Rust, gcloud, Vercel, Docker's engine) are reported, not available; looking for kept-out files by pattern (`.env`, keys) stops after 300,000 files in a shared folder, and says so; a ticked tool's cache larger than 16 MB or 2,000 files isn't copied into the VM, so it starts empty there (installs download again); the search for git repositories and editor files stops after 300,000 entries or 12 levels and skips `node_modules`, and says so. A git repository the agent creates (a bare one included) is reported when the run ends, not prevented: git on your Mac would use its settings when run in that folder. Everything the agent writes in the project is yours to review before you run it.
+
+### The native sandbox
+
+Without the VM engine, Claude Code starts as usual, in your terminal, with your Mac's own tools: the walls come from the operating system's own sandbox (Seatbelt on macOS, bubblewrap on Linux), through Anthropic's [sandbox-runtime](https://github.com/anthropic-experimental/sandbox-runtime). With **All folders**, the agent can read and change every folder in your home there. Unticked tools are forbidden by name, wherever their copies are, and a tool you allow keeps what it runs on (Homebrew's `aws` is a Python script, so Python stays allowed with it; `patchguard` says so when it starts). With **Only the ones I choose** for Claude Code, it asks Claude Code the same list when it starts, from inside its walls (so a project's MCP servers never start outside them just to be listed), and keeps the answer in `~/.patchguard/cache` until something that decides it changes; a profile that uses a claude.ai connector asks every time.
+
+**What stays closed, whatever the profile says.** Patchbay (port 4317, or the port it records in `~/.patchguard/patchbay.json` when it starts), so an agent can't use it to change its own profile; and anything that would let the agent change its own rules or run code outside the sandbox later: shell startup files, login items (`~/Library/LaunchAgents`), git hooks in any project, the programs on your `PATH` and Claude Code's own, `~/.ssh` and `~/.gnupg`, your git settings, Claude Code's settings, hooks, plugins, skills and `~/.claude.json`, the project's `.claude/settings.json` and `.mcp.json`, and `~/.patchguard`. The profile is read once, when the agent starts.
+
+Its limits:
+
+- Tested on macOS (Apple silicon). Linux uses the same rules through bubblewrap, untested so far. Not on Windows.
+- With **All folders**, the agent can change your other projects' files, including scripts you will run yourself later (`package.json`, a `Makefile`). Narrow the folders for a project you don't trust.
+- Outside your home folder, files stay readable (system folders, `/tmp`, other volumes), not writable.
+- Claude Code must already trust the folder: inside the sandbox it can't record your answer. Run `claude` there once without patchguard first.
+- A tool you tick can read its own login (the AWS CLI reads your keys in `~/.aws`) and send it to its own sites only. Every site you allow is a way out for data: allow GitHub, and the agent can push the project anywhere you can.
+- With **Only the ones I choose**, an MCP server you didn't add still starts (unless no server is added at all); the agent just gets none of its tools. One plugin built into Claude Code (`cc-plugin-sec-default`) stays on whatever the profile says.
+- The first launch in a folder takes a few seconds more, while `patchguard` reads Claude Code's list; later launches use the cached answer.
+- Blocks count for the whole session: macOS doesn't say which helper tried. When many come at once, macOS can skip a few reports.
+- Forbidding a command-line tool works on macOS only for now (`patchguard` refuses to start elsewhere rather than let it run), and only for the copies installed on this computer: with the internet open, an agent could download its own.
+- No USB devices yet: the sandbox refuses the calls a serial port needs.
+- Codex and OpenCode run inside a profile, but without the base setup Claude Code gets, so they may need folders added by hand.
+- macOS marks `sandbox-exec`, which Seatbelt sandboxes rely on, as deprecated. It works today; a future macOS could change that.
+
 ## Configuration
 
 All optional, as environment variables:
@@ -93,6 +162,7 @@ All optional, as environment variables:
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its data, if you moved it. |
 | `CODEX_HOME` | `~/.codex` | Where Codex keeps its data, if you moved it. |
 | `PATCHBAY_OPENCODE` | `1` | Set to `0` to disable OpenCode discovery and all CLI calls. |
+| `PATCHGUARD_HOME` | `~/.patchguard` | Where Patchguard profiles and block logs live (read by Patchbay and the `patchguard` command). |
 
 ```bash
 PORT=5000 LOOKBACK_HOURS=48 npm start
@@ -103,9 +173,9 @@ PORT=5000 LOOKBACK_HOURS=48 npm start
 Your transcripts hold your prompts, your code and whatever your agents read, so Patchbay treats them as private:
 
 - It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
-- It refuses anything but reads, except **Go to its terminal**, which only Patchbay's own page can ask for. It brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
+- It refuses anything but reads, except **Go to its terminal** and saving or deleting a Patchguard profile, which only Patchbay's own page can ask for. The terminal button brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
 - The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
-- It makes no network requests of its own and writes nothing to disk. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
+- It makes no network requests of its own. The only files it writes are the Patchguard profiles you save, readable by you only. Asking Claude Code for its list runs `claude -p /cost --no-session-persistence` with your hooks off, only in a folder one of your sessions worked in. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
 
 Do not expose its port to a network: anyone who can reach it can read your transcripts.
 
@@ -148,7 +218,7 @@ The server sends changes to the page over Server-Sent Events. Opening a session 
 ## Development
 
 ```bash
-npm test     # transcript, live update, replay and Patterns self-checks
+npm test     # transcript, live update, replay, Patterns and Patchguard self-checks
 ```
 
 | File | Role |
@@ -159,6 +229,8 @@ npm test     # transcript, live update, replay and Patterns self-checks
 | `public/runs.js` | Groups lead and helper activity by prompt for replay. |
 | `patterns.js` | Reads weeks of history and finds what repeats (runs in a worker thread). |
 | `public/app.js` | The page: sidebar, graph, replay, panel, Patterns. |
+| `guard.js`, `public/guard.js` | Patchguard in Patchbay: profiles, Claude Code's list, and what guarded sessions got blocked from. |
+| `patchguard/` | The `patchguard` command (`cli.js`), the profile rules shared with Patchbay (`profile.js`) and what each command-line tool needs (`recipes.js`). |
 | `public/style.css`, `public/index.html` | Look and layout. |
 | `test.js` | Checks transcript parsing, provider discovery, live refreshes, replay and Patterns with local fixtures. |
 

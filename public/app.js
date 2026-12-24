@@ -74,7 +74,7 @@ const soonKeys = new Set();
 function invalidate(...keys) { for (const k of keys) dirty[k] = true; raf ||= requestAnimationFrame(frame); }
 // Live events arrive in bursts: coalesce their redraws to about 7 per second.
 function soon(...keys) { keys.forEach(k => soonKeys.add(k)); soonT ||= setTimeout(() => { soonT = 0; invalidate(...soonKeys); soonKeys.clear(); }, 150); }
-const ALL = ['top', 'side', 'home', 'canvas', 'panel', 'runs', 'patterns'];
+const ALL = ['top', 'side', 'home', 'canvas', 'panel', 'runs', 'patterns', 'guard'];
 
 const title = a => a?.title || (a?.kind === 'subagent' ? a.agentType || 'Helper' : a?.sid ? `Session ${a.sid.slice(0, 8)}` : 'Agent');
 // Helpers run inside their lead's process, so the lead's running state is theirs.
@@ -352,6 +352,7 @@ function frame() {
   if (dirty.runs && S.sel) renderRuns();
   if (dirty.panel) renderPanel();
   if (dirty.patterns) renderPatterns();
+  if (dirty.guard) renderGuard();
 }
 const loading = new Set();
 async function loadFull(id) {
@@ -575,16 +576,20 @@ function renderTop() {
   const brand = '<button class="brand" data-act="home" title="All agents"><span class="brand-lamp" id="connLamp"></span>Patchbay</button>';
   const a = S.sel && S.agents.get(S.sel);
   const n = S.pat?.data ? ['relearn', 'corrections', 'failures', 'prompts'].reduce((k, x) => k + S.pat.data[x].length, 0) : 0;
-  const patBtn = `<button class="ghost" data-act="patterns" title="What your agents keep redoing across sessions (P)">Patterns${n ? ` <span class="n">${n}</span>` : ''}</button>`;
+  const patBtn = `<button class="ghost" data-act="patterns" title="What your agents keep redoing across sessions (P)">Patterns${n ? ` <span class="n">${n}</span>` : ''}</button>`
+    + '<button class="ghost" data-act="g-open" title="Choose what an agent may touch, and run it in a sandbox (G)">Patchguard</button>';
   let html;
   const needs = needsBtn(S.view !== 'patterns' && !a);
-  if (S.view === 'patterns') {
+  if (S.view === 'guard') {
+    html = `${brand}<span class="crumb">/</span><span class="top-title">Patchguard</span><span class="grow"></span><span class="meta">${S.g.data ? `Profiles are saved in ${esc(S.g.data.dir)}` : ''}</span>${needs}`;
+  } else if (S.view === 'patterns') {
     html = `${brand}<span class="crumb">/</span><span class="top-title">Patterns</span><span class="grow"></span><span class="meta">Across your sessions of the last ${S.pat?.data?.days || 60} days</span>${needs}`;
   } else if (a) {
     const team = teamOf(a), busy = [a, ...team].filter(x => display(x) === 'working').length, st = effective(a), r = S.run != null && S.hist?.runs[S.run];
     html = `${brand}<span class="crumb">/</span><span class="top-title" title="${esc(title(a))}">${esc(title(a))}</span>
       ${r ? `<span class="pill replaying"><span class="lamp" data-status="waiting"></span>Replaying the run of ${clock(r.t0)}</span>`
         : `<span class="pill" data-status="${st}"><span class="lamp" data-status="${st}"></span>${team.length ? `Team of ${team.length + 1} agents${busy ? `, ${busy} working` : ''}` : st === 'working' ? 'Working alone' : 'Works alone'}</span>`}
+      ${a.guard ? `<button class="pill guard-pill" data-act="g-blocks" aria-pressed="${S.node === 'guard'}" title="Ran inside the Patchguard profile ${esc(a.guard.profiles.join(', '))}. Click to see what it was refused.">${ICON_SHIELD}${esc(a.guard.profile)}${a.guard.blocked ? `<span class="g-nb">${a.guard.blocked} blocked</span>` : ''}</button>` : ''}
       <span class="grow"></span><span class="meta">${esc(base(a.cwd))}, last active ${ago(a.lastTs)}</span>
       ${vitals(a)}${r ? '<button data-run="live">Back to live</button>' : `${a.term ? termBtn(a) : ''}${patBtn}`}${needs}`;
   } else {
@@ -609,7 +614,7 @@ function renderSide() {
     ids.push(a.id);
     const st = effective(a), team = teamOf(a).length;
     const detail = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
-    const sub = [a.engine === 'opencode' && 'OpenCode', detail].filter(Boolean).join(' · ');
+    const sub = [a.engine === 'opencode' && 'OpenCode', a.guard && `Patchguard: ${a.guard.profile}`, detail].filter(Boolean).join(' · ');
     return `<button class="srow${S.sel === a.id ? ' sel' : ''}" data-open="${esc(a.id)}" data-status="${st}" aria-label="${esc(`${title(a)}, ${STATUS_WORD[st] || st}`)}"><span class="lamp"></span><span><span class="s-title">${esc(title(a))}</span>${sub ? `<span class="s-sub">${esc(sub)}</span>` : ''}</span><time>${agoShort(a.lastTs)}</time></button>`;
   };
   let html = '';
@@ -1049,6 +1054,7 @@ function convo(evs) {
 function panelInfo() {
   if (!S.node || !S.sel) return null;
   if (S.node === 'report') return reportInfo();
+  if (S.node === 'guard') return guardInfo();
   const r = S.run != null && S.hist?.runs[S.run], R = S.replay;
   if (S.node === 'you') {
     const text = r ? r.prompt : task([...(S.events.get(S.sel) || [])].reverse().find(isRunStart)?.s || '');
@@ -1196,6 +1202,7 @@ function open(id, view = null, wantRun = null) {
   S.node = null; S.run = null; S.replay = null; S.graphKey = null; S.hist = null; S.report = null;
   $('#home').hidden = !!id || !!S.view;
   $('#patterns').hidden = S.view !== 'patterns';
+  $('#guard').hidden = S.view !== 'guard';
   $('#canvas').hidden = !id;
   if (id) { if (!S.full.has(id)) loadFull(id); loadHistory(id); }
   invalidate(...ALL);
@@ -1218,6 +1225,7 @@ document.addEventListener('click', e => {
   const proj = t.closest('[data-proj]');
   if (proj) { const c = proj.dataset.proj; S.closed.has(c) ? S.closed.delete(c) : S.closed.add(c); localStorage.closed = JSON.stringify([...S.closed]); return invalidate('side'); }
   const act = t.closest('[data-act]')?.dataset.act;
+  if (act?.startsWith('g-') && guardAct(act, t)) return;
   if (act === 'home') open(null);
   else if (act === 'patterns') showPatterns();
   else if (act === 'patterns-refresh') loadPatterns(true);
@@ -1246,6 +1254,7 @@ document.addEventListener('keydown', e => {
   const k = e.key;
   if (k === 'Escape' && S.view) open(null);
   else if ((k === 'p' || k === 'P') && S.view !== 'patterns') showPatterns();
+  else if ((k === 'g' || k === 'G') && S.view !== 'guard') showGuard();
   else if (k === 'Escape') { if (S.node) { S.node = null; invalidate('canvas', 'panel'); } else if (S.run != null) openRun(null); else if (S.sel) open(null); document.activeElement?.blur?.(); }
   else if (k === ' ' && S.replay) { e.preventDefault(); togglePlay(); }
   else if ((k === '[' || k === ']') && S.hist?.runs.length) {
@@ -1259,7 +1268,7 @@ document.addEventListener('keydown', e => {
     if (next) { e.preventDefault(); open(next); requestAnimationFrame(() => document.querySelector('.srow.sel')?.scrollIntoView({ block: 'nearest' })); }
   }
   else if ((k === 'f' || k === 'F') && S.sel) fit();
-  else if ((k === 'r' || k === 'R') && S.sel && !S.sel.startsWith('o:') && S.view !== 'patterns') { S.node = S.node === 'report' ? null : 'report'; invalidate('canvas', 'panel'); }
+  else if ((k === 'r' || k === 'R') && S.sel && !S.sel.startsWith('o:') && !S.view) { S.node = S.node === 'report' ? null : 'report'; invalidate('canvas', 'panel'); }
   else if ((k === '+' || k === '=') && S.sel) zoomBy(1.2);
   else if (k === '-' && S.sel) zoomBy(1 / 1.2);
 });
@@ -1269,5 +1278,6 @@ setInterval(() => { const a = S.sel && S.agents.get(S.sel); if (a && !S.replay &
 setInterval(() => { invalidate('side', 'top', 'home'); updateTitle(); }, 30000);
 new ResizeObserver(() => { if (S.sel) invalidate('canvas'); }).observe(canvasEl);
 
+initGuard();
 open(S.sel);
 connect();

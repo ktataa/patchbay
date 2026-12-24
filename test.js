@@ -4,6 +4,8 @@ const assert = require('assert');
 // Claude Code's list of running sessions is read from a temp folder (set before server.js reads its config).
 const regHome = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pb-reg-'));
 process.env.CLAUDE_CONFIG_DIR = regHome;
+// Patchguard's profiles and block logs, in a temp folder too.
+process.env.PATCHGUARD_HOME = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pb-guard-'));
 const { parseClaude, parseCodex, ensureAgent, agents, readRegistry, pickFolder, report, serverLabel, readNew, runTimes } = require('./server');
 
 // Claude transcript: prompt -> tool call -> result -> final answer
@@ -579,6 +581,327 @@ async function testOpenCode() {
     if (saved === undefined) delete process.env.PATCHBAY_OPENCODE;
     else process.env.PATCHBAY_OPENCODE = saved;
   }
+}
+
+// Patchguard: a profile is checked before it is saved or run, and becomes sandbox settings plus Claude Code switches.
+{
+  const fs = require('fs'), path = require('path'), os = require('os');
+  const P = require('./patchguard/profile'), G = require('./guard');
+  const home = '/Users/sam', cwd = '/Users/sam/code/app';
+  // What can't be opened is refused with a reason; the rest is kept.
+  let r = P.validate({ name: 'Docs', folders: [{ path: '~/.claude', write: true }, { path: '~' }, { path: 'rel/x' }, { path: '~/data/../..' }, { path: '~/data' }],
+    internet: ['localhost:4317', '10.0.0.1', 'PyPI.org', 'pypi.org', 'not a domain'], cli: ['aws', 'nope'],
+    claude: { extras: 'bogus', mcp: [{ name: 'db', dir: '' }, { name: 'x', dir: 'relative' }, { name: '' }], skills: [{ name: 's', dir: '', paths: ['rel'] }], plugins: ['ok@m', 'bad id!'] } }, home);
+  assert.deepEqual(r.profile.folders, [{ path: '~/data', write: false }]);
+  assert.deepEqual(r.profile.internet, ['pypi.org']);
+  assert.deepEqual(r.profile.cli, ['aws']);
+  // Unknown or broken Claude Code items are dropped: "only the ones I choose" with what is left.
+  assert.deepEqual([r.profile.claude.extras, r.profile.claude.mcp, r.profile.claude.skills, r.profile.claude.plugins], ['all', [{ name: 'db', dir: '' }], [], ['ok@m']]);
+  for (const re of [/name takes/, /can't be writable/, /too broad/, /from \/ or from ~/, /localhost/, /isn't a domain/, /Unknown tool "nope"/])
+    assert.ok(r.errors.some(e => re.test(e)), re);
+  // The claude.ai connectors' one address opens with "all", or when one connector is chosen.
+  const proxy = cl => P.toSrt(P.validate({ name: 'a', internetAccess: 'chosen', claude: cl }).profile, { cwd, home, agent: 'claude' }).network.allowedDomains.includes('mcp-proxy.anthropic.com');
+  assert.deepEqual([proxy({ extras: 'all' }), proxy({ extras: 'chosen', mcp: [{ name: 'claude.ai Canva', dir: '' }] }), proxy({ extras: 'chosen', mcp: [{ name: 'db', dir: '' }] })], [true, true, false]);
+
+  // Sandbox settings: home hidden, the project and listed folders open, Claude Code's own needs added, its rules locked.
+  // By default every folder in your home is open, read and write; Claude Code's and Patchguard's settings stay locked.
+  const open = P.validate({ name: 'o' }, home).profile, oc = P.toSrt(open, { cwd, home, agent: 'claude' }).filesystem;
+  assert.deepEqual([open.folderAccess, open.internetAccess, open.claude.extras], ['all', 'all', 'all']);
+  assert.deepEqual([oc.denyRead, oc.allowWrite.includes(home)], [[], true]);
+  // Every site, without "*": the proxy asks allowSite, which refuses this computer in every spelling.
+  assert.ok(!P.toSrt(open, { cwd, home, agent: 'claude' }).network.allowedDomains.includes('*'));
+  for (const h of ['localhost', 'a.localhost', '127.0.0.1', '127.1', '2130706433', '0x7f.1', '[::1]', '::ffff:127.0.0.1', '::ffff:7f00:1', '0.0.0.0', '169.254.169.254', 'fe80::1', '64:ff9b::7f00:1', '10.0.0.7'])
+    assert.equal(P.allowSite(open, h, ['10.0.0.7']), false, h);
+  for (const h of ['example.com', '8.8.8.8', '192.168.1.5', '2001:4860::8888']) assert.equal(P.allowSite(open, h, ['10.0.0.7']), true, h);
+  assert.equal(P.allowSite(P.validate({ name: 'c', internetAccess: 'chosen' }).profile, 'example.com'), false);
+  // "Only this project": the folder you run patchguard in, nothing else; folders listed for "the ones I choose" stay aside.
+  const pr = P.toSrt(P.validate({ name: 'p', folderAccess: 'project', folders: [{ path: '~/data', write: true }] }, home).profile, { cwd, home, agent: 'claude' }).filesystem;
+  assert.ok(pr.denyRead.includes('/Users') && pr.allowWrite.includes(cwd) && !pr.allowWrite.includes('/Users/sam/data') && !pr.allowRead.includes('/Users/sam/data'));
+  assert.equal(P.validate({ name: 'p', folderAccess: 'weird' }).profile.folderAccess, 'all');
+  // What would run on its own later, outside the sandbox, stays locked even with every folder open.
+  const ocd = P.toSrt(open, { cwd, home, agent: 'claude', platform: 'darwin', pathDirs: ['/usr/bin', '/Users/sam/.nvm/versions/node/v22/bin'] }).filesystem.denyWrite;
+  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', `${cwd}/.mcp.json`, '/Users/sam/.bashrc', '/Users/sam/.zshrc',
+    '/Users/sam/Library/LaunchAgents', '/Users/sam/.local/bin', '/Users/sam/.nvm/versions/node/v22/bin', '/Users/sam/**/.git/hooks']) assert.ok(ocd.includes(w), w);
+  assert.ok(!ocd.includes('/usr/bin'));
+  const p = P.validate({ name: 'x', folderAccess: 'chosen', internetAccess: 'chosen', cliAccess: 'chosen', folders: [{ path: '~/data', write: true }], internet: ['pypi.org'], cli: ['aws'], claude: { extras: 'chosen' } }, home).profile;
+  const c = P.toSrt(p, { cwd, home, tmp: '/tmp/pg', agent: 'claude', skillDeny: ['/Users/sam/.agents/skills/s'] }), fsc = c.filesystem;
+  // Hidden with chosen folders: the home folders, temp folders, drives, and Claude Code's records of other projects and sessions.
+  for (const q of ['/Users', '/Users/sam/.agents/skills/s', '/private/tmp', '/Volumes', '/Users/sam/.claude/projects/*', '/Users/sam/.claude/history.jsonl', '/Users/sam/.claude/file-history/*'])
+    assert.ok(fsc.denyRead.includes(q), q);
+  const key = cwd.replace(/[^A-Za-z0-9]/g, '-');
+  for (const w of [cwd, '/Users/sam/data', '/tmp/pg', `/Users/sam/.claude/projects/${key}`, '/Users/sam/.claude/sessions', '/Users/sam/.aws/sso/cache']) assert.ok(fsc.allowWrite.includes(w), w);
+  assert.ok(!fsc.allowWrite.includes('/Users/sam/.claude/projects') && fsc.allowRead.includes(`/Users/sam/.claude/projects/${key}`));
+  // This session's own records, when its id is known.
+  const s1 = P.toSrt(p, { cwd, home, agent: 'claude', sid: 'abc' }).filesystem;
+  assert.ok(s1.allowRead.includes('/Users/sam/.claude/file-history/abc') && s1.allowWrite.includes('/Users/sam/.claude/file-history/abc'));
+  // Every folder open: Claude Code's records stay as they are.
+  assert.ok(P.toSrt(open, { cwd, home, agent: 'claude' }).filesystem.allowWrite.includes('/Users/sam/.claude/projects'));
+  assert.ok(!fsc.allowWrite.includes('/Users/sam/.claude') && !fsc.allowWrite.includes('/Users/sam/.claude.json'));
+  for (const w of [P.DIR, '/Users/sam/.claude.json', '/Users/sam/.claude/settings.json', '/Users/sam/.claude/plugins', `${cwd}/.claude/settings.json`, `${cwd}/.mcp.json`]) assert.ok(fsc.denyWrite.includes(w), w);
+  for (const d of ['api.anthropic.com', 'pypi.org', '*.amazonaws.com']) assert.ok(c.network.allowedDomains.includes(d), d);
+  assert.ok(!c.network.allowedDomains.includes('mcp-proxy.anthropic.com'));
+  assert.equal(c.allowPty, true);
+  const linux = P.toSrt(p, { cwd, home, agent: 'claude', platform: 'linux' }).filesystem;
+  assert.ok(!linux.allowRead.some(f => f.includes('/Library/')) && linux.allowRead.includes('/Users/sam/.aws'));
+  const other = P.toSrt({ ...p, project: 'read' }, { cwd, home, agent: 'other' });
+  assert.ok(!other.filesystem.allowWrite.includes(cwd) && !other.network.allowedDomains.includes('api.anthropic.com'));
+  assert.deepEqual(P.toSrt(P.validate({ name: 'd', internetAccess: 'chosen', localAccess: 'chosen', cliAccess: 'chosen', cli: ['docker', 'postgres'] }, home).profile, { cwd, home }).network,
+    { allowedDomains: [], deniedDomains: [], allowLocalPorts: [5432], allowUnixSockets: ['/var/run/docker.sock', '/Users/sam/.docker/run/docker.sock'] });
+
+  // "All tools": every program runs and gets its installation; logins, sites, ports and sockets only with a tick.
+  {
+    const a = P.toSrt(P.validate({ name: 'a', folderAccess: 'project', internetAccess: 'chosen', localAccess: 'chosen' }, home).profile, { cwd, home, agent: 'claude' });
+    assert.ok(a.filesystem.allowRead.includes('/Users/sam/.nvm') && !a.filesystem.allowRead.includes('/Users/sam/.aws'));
+    assert.ok(!a.network.allowedDomains.includes('github.com') && !a.network.allowLocalPorts && !a.network.allowUnixSockets);
+  }
+  // The environment: an unticked tool's variables and a kept-out group's go; a ticked tool keeps the ones it shares.
+  {
+    const e = { AWS_SECRET_ACCESS_KEY: 'x', GH_TOKEN: 'x', SSH_AUTH_SOCK: 'x', PATH: '/bin', CLOUDSDK_CONFIG: 'x' };
+    assert.deepEqual(P.envFor(P.validate({ name: 'e', cliAccess: 'chosen', cli: ['gh'] }).profile, e).removed.sort(), ['AWS_SECRET_ACCESS_KEY', 'CLOUDSDK_CONFIG', 'SSH_AUTH_SOCK']);
+    assert.deepEqual(P.envFor(P.validate({ name: 'e', secrets: ['aws'] }).profile, e).removed, ['AWS_SECRET_ACCESS_KEY']);
+    assert.deepEqual(P.envFor(P.validate({ name: 'e' }).profile, e).removed, []);
+  }
+  // Kept-out files in the git history: patchguard warns, with the commit.
+  {
+    const calls = [], run = (c, a) => { calls.push(a); return { status: 0, stdout: 'eb1c25d\n' }; };
+    assert.equal(P.inHistory(P.validate({ name: 'h', secrets: ['env'] }).profile, cwd, run), 'eb1c25d');
+    assert.ok(calls[0].includes(':(glob)**/.env'));
+    assert.equal(P.inHistory(P.validate({ name: 'h' }).profile, cwd, run), null);
+  }
+  // The keychain gatekeeper: Claude Code's own items only, read the strict way.
+  {
+    const k = (a, i) => P.keychainCheck(a, i);
+    assert.equal(k(['find-generic-password', '-a', 'me', '-w', '-s', 'Claude Code-credentials']), null);
+    assert.equal(k(['-i'], 'add-generic-password -U -a "me" -s "Claude Code-credentials" -X "6869"\n'), null);
+    for (const [a, i] of [[['find-generic-password', '-w', '-s', 'gh:github.com']], [['find-generic-password', '-s', 'Claude Code', '-s', 'gh:github.com']],
+      [['-i'], 'find-generic-password -s "Claude Code\\" -s gh:github.com"\n'], [['dump-keychain']], [['find-generic-password', '-s', 'Claude Code', '/tmp/k.keychain']],
+      [['-i', 'x']], [['-i'], 'find-generic-password -s "Claude Code"\ndump-keychain\n']]) assert.ok(k(a, i), JSON.stringify(a));
+    assert.equal(P.keychainGated(P.validate({ name: 'g', cliAccess: 'chosen', cli: ['aws'] }).profile), true);
+    assert.equal(P.keychainGated(P.validate({ name: 'g', cliAccess: 'chosen', cli: ['gh'] }).profile), false);
+    assert.equal(P.keychainGated(P.validate({ name: 'g' }).profile), false);
+  }
+  // A forbidden program, by name too, wherever the copy is; reading a file with that name is refused, a folder isn't.
+  assert.deepEqual(P.programRules([], ['python3']), ['(deny process-exec* (regex #"/python3([.-]?[0-9][0-9.]*)?$"))',
+    '(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex #"/python3([.-]?[0-9][0-9.]*)?$")))']);
+
+  // Kept out, even inside what's open: hidden (no reading, no writing) or read only; ready-made groups of secrets.
+  {
+    const k = P.validate({ name: 'k', secrets: ['env', 'nope'], cliAccess: 'chosen', cli: ['aws'],
+      keepOut: [{ path: '~/money', mode: 'hide' }, { path: '~/docs', mode: 'read' }, { path: '~' }, { path: '~/.claude' }, { path: 'rel' }, { path: '~/money/' }] }, home);
+    assert.deepEqual(k.profile.secrets, ['env']);
+    assert.deepEqual(k.profile.keepOut, [{ path: '~/money', mode: 'hide' }, { path: '~/docs', mode: 'read' }]);
+    for (const re of [/too broad/, /Claude Code needs it/, /from \/ or from ~/]) assert.ok(k.errors.some(e => re.test(e)), re);
+    const f = P.toSrt(k.profile, { cwd: '/srv/app', home, agent: 'claude' }).filesystem;
+    for (const q of ['/Users/sam/money', '/Users/sam/**/.env', '/Users/sam/**/.env.*', '/srv/app/**/.env']) { assert.ok(f.denyRead.includes(q), q); assert.ok(f.denyWrite.includes(q), q); }
+    assert.ok(f.denyWrite.includes('/Users/sam/docs') && !f.denyRead.includes('/Users/sam/docs'));
+    // What you keep out wins over a folder a ticked tool would open inside it.
+    const a = P.toSrt(P.validate({ name: 'a', folderAccess: 'chosen', secrets: ['aws'], cliAccess: 'chosen', cli: ['aws'] }, home).profile, { cwd, home, agent: 'claude' }).filesystem;
+    assert.ok(a.denyRead.includes('/Users/sam/.aws') && !a.allowRead.includes('/Users/sam/.aws'));
+  }
+  // Picking a folder: names only, inside your home only.
+  {
+    const os = require('os'), b = G.browse('~');
+    assert.ok(Array.isArray(b.entries) && b.path === '~' && b.parent === null && b.entries.every(e => e.dir && !e.name.startsWith('.')));
+    assert.match(G.browse('/etc').error, /inside your home/);
+    assert.match(G.browse('~/../..').error, /inside your home/);
+    const dir = fs.mkdtempSync(path.join(os.homedir(), '.pb-browse-')); fs.mkdirSync(path.join(dir, 'sub')); fs.writeFileSync(path.join(dir, 'f.txt'), 'x'); fs.writeFileSync(path.join(dir, '.hid'), 'x');
+    const rel = '~' + dir.slice(os.homedir().length);
+    assert.deepEqual(G.browse(rel).entries, [{ name: 'sub', dir: true }]);
+    assert.deepEqual(G.browse(rel, { files: true, hidden: true }).entries.map(e => e.name), ['sub', '.hid', 'f.txt']);
+    fs.rmSync(dir, { recursive: true });
+  }
+
+  // This computer: every server but Patchbay by default, or the ports chosen (reach them, start a server there).
+  {
+    const all = P.validate({ name: 'l' }).profile, mac = { cwd, home, agent: 'claude', platform: 'darwin' };
+    assert.equal(all.localAccess, 'all');
+    assert.equal(P.toSrt(all, mac).network.allowLocalBinding, true);
+    assert.equal(P.toSrt(all, { ...mac, platform: 'linux' }).network.allowLocalBinding, undefined);
+    // macOS's certificate check: with every site open only, since it can fetch outside the proxy.
+    assert.deepEqual(P.toSrt(all, mac).network.allowMachLookup, ['com.apple.TrustEvaluationAgent']);
+    assert.equal(P.toSrt(P.validate({ name: 'n', internetAccess: 'chosen' }).profile, mac).network.allowMachLookup, undefined);
+    assert.deepEqual(P.localRules(all, [4317]), ['(deny network-outbound (remote ip "localhost:4317"))']);
+    const ch = P.validate({ name: 'l', localAccess: 'chosen', localPorts: [3000, '8080', 3000, 0, 'x', 4317] });
+    assert.deepEqual(ch.profile.localPorts, [3000, 8080]);
+    assert.ok(ch.errors.some(e => /Patchbay's port/.test(e)) && ch.errors.filter(e => /isn't a port/.test(e)).length === 2);
+    const n = P.toSrt(ch.profile, mac).network;
+    assert.ok(!n.allowLocalBinding && n.allowLocalPorts.includes(3000) && n.allowLocalPorts.includes(8080));
+    assert.deepEqual(P.localRules(ch.profile, [4317]), ['(allow network-bind (local ip "*:3000"))', '(allow network-inbound (local ip "*:3000"))',
+      '(allow network-bind (local ip "*:8080"))', '(allow network-inbound (local ip "*:8080"))', '(deny network-outbound (remote ip "localhost:4317"))']);
+    assert.ok(P.patchbayPorts().includes(4317));
+  }
+
+  // Command-line tools: with "only the ones I choose", a tool not ticked can't run; a program two tools share runs if one is
+  // ticked; your own commands are allowed or not by name.
+  {
+    const q = P.validate({ name: 't', cliAccess: 'chosen', cli: ['git', 'aws'], commands: [{ name: 'make', on: false }, { name: 'deploy.sh', on: true }, { name: 'bad name' }, { name: '/bin/x' }] }).profile;
+    assert.deepEqual(q.commands, [{ name: 'make', on: false }, { name: 'deploy.sh', on: true }]);
+    const blocked = P.blockedBins(q);
+    assert.ok(blocked.includes('curl') && blocked.includes('gh') && blocked.includes('make') && !blocked.includes('git') && !blocked.includes('aws') && !blocked.includes('deploy.sh'));
+    assert.deepEqual(P.blockedBins(P.validate({ name: 't' }).profile), []); // all tools: nothing forbidden
+    // Node is ticked unless unticked: hooks, plugins and MCP servers run on it.
+    assert.deepEqual(P.validate({ name: 't' }).profile.cli, ['node-nvm']);
+    assert.deepEqual(P.validate({ name: 't', cli: [] }).profile.cli, []);
+    assert.ok(!P.blockedBins(P.validate({ name: 't', cliAccess: 'chosen' }).profile).includes('node'));
+    // The rules go at the end of the sandbox profile, inside its quotes; without that profile, nothing is started.
+    const wrapped = `env A=1 /usr/bin/sandbox-exec -p '(version 1)\n(allow process-exec)\n(deny file-read-data (literal "/x") (with message "TAG"))\n(it'"'"'s)' /bin/bash -c 'git status'`;
+    const out = P.addRules(wrapped, P.programRules(['/usr/bin/git', '/opt/a "b"/git', "/it's/git"]));
+    assert.equal(out, `env A=1 /usr/bin/sandbox-exec -p '(version 1)\n(allow process-exec)\n(deny file-read-data (literal "/x") (with message "TAG"))\n(it'"'"'s)\n(deny process-exec* (literal "/usr/bin/git") (with message "TAG"))\n(deny process-exec* (literal "/opt/a \\"b\\"/git") (with message "TAG"))' /bin/bash -c 'git status'`);
+    assert.equal(P.addRules('bwrap --ro-bind / / bash -c x', P.programRules(['/usr/bin/git'])), null);
+    assert.equal(P.addRules('anything', []), 'anything');
+  }
+
+  // Claude Code switches, from the launch plan.
+  assert.match(P.sandboxNote('z'), /Patchguard sandbox profile "z".*don't try to get around it/);
+  assert.deepEqual(P.claudeArgs(P.validate({ name: 'y', claude: { toolsOff: ['WebFetch'], builtinSkills: false, hooks: true } }).profile,
+    { strict: false, mcpDeny: ['mcp__db'], pluginsOff: ['ponytail@ponytail'] }),
+    ['--settings', '{"enabledPlugins":{"ponytail@ponytail":false}}', '--disallowedTools', 'WebFetch,mcp__db', '--disable-slash-commands', '--append-system-prompt', P.sandboxNote('y')]);
+
+  // "Only the ones I choose": whatever Claude Code has here and wasn't chosen is closed, added later or not.
+  {
+    const inv = { mcp: [{ name: 'claude.ai Canva', prefix: 'mcp__claude_ai_Canva' }, { name: 'db', prefix: 'mcp__db' }, { name: 'repo', prefix: 'mcp__repo' }, { name: 'new-one', prefix: 'mcp__new-one' }],
+      skills: [{ name: 'mine', paths: ['/h/.claude/skills/mine'] }, { name: 'later', paths: ['/h/.claude/skills/later'] }, { name: 'proj', paths: [`${cwd}/.claude/skills/proj`] }, { name: 'batch', paths: [] }],
+      plugins: [{ name: 'a', id: 'a@m' }, { name: 'b', id: 'b@m' }] };
+    const chose = cl => P.validate({ name: 'c', claude: { extras: 'chosen', ...cl } }).profile;
+    const plan = P.launchPlan(chose({ mcp: [{ name: 'db', dir: '' }, { name: 'repo', dir: cwd }], skills: [{ name: 'mine', dir: '', paths: ['/h/.claude/skills/mine'] }], plugins: ['a@m'] }), inv, cwd, { mcp: ['repo'] });
+    assert.deepEqual(plan.mcpDeny, ['mcp__claude_ai_Canva', 'mcp__new-one']);
+    // A chosen plugin brings its skills and servers; one that isn't chosen keeps them closed.
+    const inv2 = { ...inv, mcp: [...inv.mcp, { name: 'plugin:a:srv', prefix: 'mcp__plugin_a_srv' }, { name: 'plugin:b:srv', prefix: 'mcp__plugin_b_srv' }],
+      skills: [...inv.skills, { name: 'a:s', source: 'plugin:a', paths: ['/pl/a/s'] }, { name: 'b:s', source: 'plugin:b', paths: ['/pl/b/s'] }] };
+    const p2 = P.launchPlan(chose({ plugins: ['a@m'] }), inv2, cwd, { mcp: [] });
+    assert.deepEqual([p2.strict, p2.mcpDeny.includes('mcp__plugin_a_srv'), p2.mcpDeny.includes('mcp__plugin_b_srv'), p2.skillDeny.includes('/pl/a/s'), p2.skillDeny.includes('/pl/b/s')], [false, false, true, false, true]);
+    assert.deepEqual(plan.pluginsOff, ['b@m']);
+    assert.deepEqual(plan.skillDeny, ['/h/.claude/skills/later', `${cwd}/.claude/skills/proj`]); // a built-in skill (no folder) is never closed this way
+    // A project's server chosen in another project stays closed here, even with the same name.
+    assert.deepEqual(P.launchPlan(chose({ mcp: [{ name: 'repo', dir: '/elsewhere' }] }), inv, cwd, { mcp: ['repo'] }).mcpDeny.includes('mcp__repo'), true);
+    // No MCP server chosen: none starts at all. "All of them": nothing is closed.
+    assert.equal(P.launchPlan(chose({}), inv, cwd).strict, true);
+    assert.deepEqual(P.launchPlan(chose({ extras: 'all' }), inv, cwd), { strict: false, mcpDeny: [], pluginsOff: [], skillDeny: [], noSkills: false });
+  }
+
+  // Blocks, as macOS and the proxy report them.
+  assert.deepEqual(P.parseBlock('deny network-outbound github.com:443 (host is not on the allow list)'), { kind: 'internet', target: 'github.com', proc: '' });
+  assert.deepEqual(P.parseBlock('cat(123) deny(1) file-read-data /Users/sam/secret'), { kind: 'read', target: '/Users/sam/secret', proc: 'cat', op: 'file-read-data' });
+  assert.equal(P.parseBlock('2.1.357(9) deny(1) file-write-create /Users/sam/x').proc, 'claude');
+  assert.equal(P.parseBlock('zsh(1) deny(1) sysctl-read kern.x').kind, 'system');
+
+  // What would open a block: a tool's recipe, a site (with its port), a folder; never Claude Code's own files, never the whole home.
+  const H = os.homedir();
+  assert.deepEqual(G.classify({ kind: 'internet', target: 'registry.npmjs.org' }), { suggest: { recipe: 'npm' } });
+  assert.deepEqual(G.classify({ kind: 'internet', target: 'docs.example.com:8443' }), { suggest: { domain: 'docs.example.com:8443' } });
+  assert.deepEqual(G.classify({ kind: 'read', target: H + '/.aws/config' }), { suggest: { recipe: 'aws' } });
+  assert.equal(G.classify({ kind: 'write', target: H + '/.claude/plugins/x' }).hidden, true);
+  assert.equal(G.classify({ kind: 'system', target: 'kern.x' }).hidden, true);
+  assert.deepEqual(G.classify({ kind: 'read', target: H + '/no-such-dir-pg/notes.txt' }), { suggest: { folder: '~/no-such-dir-pg', write: false } });
+  assert.deepEqual(G.classify({ kind: 'read', target: H + '/notes.txt' }), {});
+
+  // Logs: a session's profile and count reach Patchbay, Claude Code's own housekeeping doesn't count.
+  fs.mkdirSync(P.LOGS, { recursive: true });
+  const log = path.join(P.LOGS, 'a.jsonl'), row = o => JSON.stringify(o) + '\n';
+  fs.writeFileSync(log, [{ type: 'start', profile: 'web', command: 'claude', cwd, t: 1 }, { type: 'session', sid: 'g1', t: 2 },
+    { type: 'block', kind: 'internet', target: 'pypi.org', proc: '', t: 3 }, { type: 'block', kind: 'internet', target: 'pypi.org', proc: '', t: 4 },
+    { type: 'block', kind: 'write', target: H + '/.claude/x', proc: 'claude', t: 5 }, { type: 'block', kind: 'system', target: 'kern', proc: 'zsh', t: 6 }].map(row).join(''));
+  assert.deepEqual(G.scanLogs().get('g1'), { profile: 'web', profiles: ['web'], blocked: 1, live: true });
+  assert.equal(ensureAgent('c:g1', { sid: 'g1' }).guard.profile, 'web');
+  fs.appendFileSync(log, row({ type: 'end', code: 0, t: 7 }));
+  assert.equal(G.scanLogs().get('g1').live, false);
+  const B = G.blocks('g1');
+  assert.deepEqual(B.groups.map(g => [g.target, g.count, g.suggest]), [['pypi.org', 2, { recipe: 'python' }]]);
+  assert.equal(B.hidden, 2);
+  assert.equal(G.blocks('unknown'), null);
+
+  // Saving checks the profile again and writes it for you only; deleting twice says so.
+  assert.equal(G.save('web', { internet: ['localhost'] })[0], 400);
+  assert.equal(G.save('web', { internet: ['pypi.org'] })[0], 200);
+  assert.equal(fs.statSync(path.join(P.PROFILES, 'web.json')).mode & 0o777, 0o600);
+  assert.deepEqual(G.profiles().map(x => [x.name, x.profile.internet, x.errors]), [['web', ['pypi.org'], []]]);
+  assert.equal(G.remove('web')[0], 200);
+  assert.equal(G.remove('web')[0], 404);
+  assert.equal(G.remove('../x')[0], 400);
+
+  // Claude Code's own list: skills placed by where they live; plugin skills, project skills, synced and built-in ones told apart.
+  const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-inv-')), proj = path.join(tmp, 'app'), plug = path.join(tmp, 'plug');
+  for (const [d, desc] of [[path.join(proj, '.claude', 'skills', 'mine'), 'Mine'], [path.join(plug, 'skills', 's1'), 'From p']]) { fs.mkdirSync(d, { recursive: true }); fs.writeFileSync(path.join(d, 'SKILL.md'), `---\nname: x\ndescription: ${desc}\n---\n`); }
+  const init = { type: 'system', subtype: 'init', claude_code_version: '9.9', tools: ['Read', 'mcp__db__q'], plugins: [{ name: 'p', source: 'p@market', path: plug }],
+    mcp_servers: [{ name: 'claude.ai Canva', status: 'connected' }, { name: 'plugin:m:gmail', status: 'failed', source: 'plugin' }, { name: 'db', status: 'connected', source: 'user' }],
+    skills: ['mine', 'p:s1', 'no-such-org:zz-no-such-skill', 'builtin-thing'] };
+  const I = P.inventoryShape(init, proj);
+  assert.deepEqual(I.tools, ['Read']);
+  assert.deepEqual(I.mcp.map(m => [m.source, m.prefix]), [['claude.ai', 'mcp__claude_ai_Canva'], ['plugin', 'mcp__plugin_m_gmail'], ['yours', 'mcp__db']]);
+  assert.deepEqual(I.skills.map(s => [s.name, s.source, s.paths.length > 0, s.description]),
+    [['mine', 'project', true, 'Mine'], ['p:s1', 'plugin:p', true, 'From p'], ['no-such-org:zz-no-such-skill', 'claude.ai', false, ''], ['builtin-thing', 'builtin', false, '']]);
+  // It asks Claude Code once and keeps the answer.
+  let runs = 0;
+  const fake = (cmd, args, opts, cb) => { runs++; assert.ok(args.includes('/cost') && args.includes('--no-session-persistence')); cb(null, 'noise\n' + JSON.stringify(init) + '\n'); };
+  G.inventory(proj, false, fake).then(async v => {
+    assert.equal(v.data.version, '9.9');
+    assert.equal((await G.inventory(proj, false, fake)).data.version, '9.9');
+    assert.equal(runs, 1);
+  });
+}
+
+// Patchguard's editor: what a project adds to what every project gets, what the agent gets there, and the command to run it.
+{
+  const fs = require('fs'), path = require('path');
+  const P = require('./patchguard/profile'), G = require('./guard');
+  const { gOnlyHere, gCounts, gRunCmd } = require('./public/guard');
+  const inv = { tools: ['Read', 'Bash', 'WebFetch'],
+    mcp: [{ name: 'claude.ai Canva' }, { name: 'plugin:mkt:gmail' }, { name: 'db' }, { name: 'manifold' }],
+    skills: [{ name: 'mine', source: 'yours' }, { name: 'mkt:brief', source: 'plugin:mkt' }, { name: 'proj1', source: 'project' }],
+    plugins: [{ name: 'mkt', id: 'mkt@market' }, { name: 'other', id: 'other@market' }] };
+  const ev = { mcp: inv.mcp.slice(0, 3), skills: inv.skills.slice(0, 2) };
+  assert.deepEqual(gOnlyHere(ev, inv), { mcp: [{ name: 'manifold' }], skills: [{ name: 'proj1', source: 'project' }] });
+  // What the agent gets in a project: what was chosen, a project's own items only for that project, and a plugin that isn't
+  // on takes its skills and servers with it.
+  const P2 = { ...inv, skills: [...inv.skills.map(k => ({ ...k, paths: [`/s/${k.name}`] })), { name: 'batch', source: 'builtin', paths: [] }] };
+  const c = { extras: 'chosen', mcp: [{ name: 'claude.ai Canva', dir: '' }, { name: 'plugin:mkt:gmail', dir: '' }, { name: 'manifold', dir: '/p/x' }],
+    skills: [{ name: 'mine', dir: '', paths: ['/s/mine'] }, { name: 'mkt:brief', dir: '', paths: ['/s/mkt:brief'] }], plugins: ['other@market'], builtinSkills: true, toolsOff: ['WebFetch'] };
+  assert.deepEqual(gCounts(c, P2, ev, '/p/x'), { tools: [2, 3], mcp: [2, 4], skills: [2, 4], plugins: [1, 2] });
+  assert.equal(gCounts(c, P2, ev, '/p/other').mcp[0], 1); // manifold was chosen for /p/x only
+  assert.deepEqual(gCounts({ ...c, plugins: ['mkt@market', 'other@market'] }, P2, ev, '/p/x').mcp, [3, 4]);
+  assert.deepEqual(gCounts({ ...c, mcp: [], skills: [], plugins: ['mkt@market'] }, P2, ev, '/p/x'), { tools: [2, 3], mcp: [1, 4], skills: [2, 4], plugins: [1, 2] }); // the plugin brings its server and skill
+  assert.deepEqual(gCounts({ ...c, extras: 'all' }, P2, ev, '/p/x'), { tools: [2, 3], mcp: [4, 4], skills: [4, 4], plugins: [2, 2] });
+  assert.equal(gCounts({ ...c, builtinSkills: false }, P2, ev, '/p/x').skills[0], 0);
+  // The command goes into the project first: short under your home, quoted when the path needs it.
+  assert.equal(gRunCmd('/Users/sam/code/app', 'try', '/Users/sam'), 'cd ~/code/app && patchguard claude --profile try');
+  assert.equal(gRunCmd('/Users/sam/My Project', 'try', '/Users/sam'), "cd '/Users/sam/My Project' && patchguard claude --profile try");
+  assert.equal(gRunCmd("/srv/it's", '', '/Users/sam'), "cd '/srv/it'\\''s' && patchguard claude --profile <name>");
+
+  // The MCP servers a folder adds itself; and what decides Claude Code's list, which changes when one of them does.
+  {
+    const os = require('os'), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-own-')), cfg = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-cfg-')), saved = process.env.CLAUDE_CONFIG_DIR;
+    fs.writeFileSync(path.join(dir, '.mcp.json'), JSON.stringify({ mcpServers: { repo: {} } }));
+    fs.writeFileSync(path.join(cfg, '.claude.json'), JSON.stringify({ mcpServers: { db: {} }, projects: { [dir]: { mcpServers: { manifold: {} } } } }));
+    process.env.CLAUDE_CONFIG_DIR = cfg;
+    assert.deepEqual(P.projectExtras(dir).mcp.sort(), ['manifold', 'repo']);
+    const k1 = P.inventoryKey(dir, '/bin/claude');
+    assert.equal(P.inventoryKey(dir, '/bin/claude'), k1);
+    fs.mkdirSync(path.join(dir, '.claude', 'skills', 'new'), { recursive: true });
+    const k2 = P.inventoryKey(dir, '/bin/claude');
+    assert.notEqual(k2, k1);
+    fs.writeFileSync(path.join(cfg, '.claude.json'), JSON.stringify({ mcpServers: { db: {}, added: {} }, projects: { [dir]: { mcpServers: { manifold: {} } } } }));
+    assert.notEqual(P.inventoryKey(dir, '/bin/claude'), k2);
+    process.env.CLAUDE_CONFIG_DIR = saved;
+  }
+
+  // A folder is trusted when you said yes there, or in a folder above it.
+  const trust = { '/a': { hasTrustDialogAccepted: true }, '/a/b/c': { hasTrustDialogAccepted: false } };
+  assert.equal(P.isTrusted('/a/b/c', trust), true);
+  assert.equal(P.isTrusted('/a', trust), true);
+  assert.equal(P.isTrusted('/x/y', trust), false);
+  // Projects offered in the editor: your sessions' folders that still exist, minus temporary ones, each with whether Claude Code trusts it.
+  const cfg = fs.mkdtempSync(path.join(require('os').tmpdir(), 'pb-trust-')), savedCfg = process.env.CLAUDE_CONFIG_DIR;
+  process.env.CLAUDE_CONFIG_DIR = cfg;
+  fs.writeFileSync(path.join(cfg, '.claude.json'), JSON.stringify({ projects: { [__dirname]: { hasTrustDialogAccepted: true } } }));
+  assert.deepEqual(G.overview([__dirname, path.dirname(__dirname), __dirname, '/tmp/x', '/private/var/folders/a/b', '/no/such/folder', '']).projects,
+    [{ path: __dirname, trusted: true }, { path: path.dirname(__dirname), trusted: false }]);
+  process.env.CLAUDE_CONFIG_DIR = savedCfg;
+  // The empty folder Claude Code is asked from for "everywhere": empty, kept, and made again if it went away.
+  const e1 = G.everywhereDir();
+  assert.deepEqual(fs.readdirSync(e1), []);
+  assert.equal(G.everywhereDir(), e1);
+  fs.rmSync(e1, { recursive: true });
+  assert.ok(fs.existsSync(G.everywhereDir()));
 }
 
 testOpenCode().then(() => console.log(`ok (${agents.size} agents parsed, OpenCode fixtures passed)`));

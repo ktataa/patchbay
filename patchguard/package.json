@@ -1,0 +1,17 @@
+{
+  "name": "patchguard",
+  "version": "0.1.0",
+  "description": "Run an AI coding agent inside a sandbox profile you composed in Patchbay.",
+  "author": "Ahmed Ktata <ahmedktata@icloud.com>",
+  "license": "MIT",
+  "private": true,
+  "bin": {
+    "patchguard": "cli.js"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.84"
+  }
+}

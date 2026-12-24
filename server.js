@@ -1,5 +1,6 @@
 #!/usr/bin/env node
-// Patchbay: see what your agents are doing, live, and how they relate. Read-only. Zero dependencies.
+// Patchbay: see what your agents are doing, live, and how they relate. Zero dependencies.
+// It reads your agents and never changes them. The only thing it saves is the Patchguard profiles you compose.
 'use strict';
 const http = require('http');
 const fs = require('fs');
@@ -10,6 +11,7 @@ const { serverLabel, stopName } = require('./patterns.js');
 const { execFile } = require('child_process');
 const oc = require('./opencode');
 const { clip, oneLine, toolLine } = require('./format');
+const G = require('./guard');
 let openCode;
 
 const PORT = +process.env.PORT || 4317;
@@ -17,6 +19,9 @@ const HOME = os.homedir();
 // Same overrides as the tools themselves: CLAUDE_CONFIG_DIR for Claude Code, CODEX_HOME for Codex.
 const CLAUDE_HOME = process.env.CLAUDE_CONFIG_DIR || path.join(HOME, '.claude');
 const CLAUDE_ROOT = path.join(CLAUDE_HOME, 'projects');
+// Claude Code's sessions: yours, and those Patchguard's VM keeps per profile (added as they appear).
+const claudeRoots = [CLAUDE_ROOT];
+const claudeRootOf = file => claudeRoots.find(r => file.startsWith(r + path.sep));
 const REGISTRY = path.join(CLAUDE_HOME, 'sessions');
 const CODEX_ROOT = path.join(process.env.CODEX_HOME || path.join(HOME, '.codex'), 'sessions');
 const LOOKBACK_MS = (+process.env.LOOKBACK_HOURS || 24) * 3600e3;
@@ -43,7 +48,7 @@ const blankAgent = id => ({ id, engine: 'claude', kind: 'session', parentId: nul
   tok: { in: 0, cr: 0, cw: 0, out: 0 }, ctxMax: 0, compactions: 0, misses: 0, start: null, cost: null, effort: '' });
 function ensureAgent(id, init = {}) {
   let a = agents.get(id);
-  if (!a) { a = blankAgent(id); agents.set(id, a); }
+  if (!a) { a = blankAgent(id); agents.set(id, a); if (id.startsWith('c:')) a.guard = G.guardOf(id.slice(2)); }
   Object.assign(a, init);
   touch(a);
   return a;
@@ -337,8 +342,9 @@ function parseCodex(a, d) {
 const idFor = (engine, sid) => (engine === 'claude' ? 'c:' : 'x:') + sid;
 
 function classify(file) {
-  if (file.startsWith(CLAUDE_ROOT + path.sep)) {
-    const rel = path.relative(CLAUDE_ROOT, file).split(path.sep);
+  const croot = claudeRootOf(file);
+  if (croot) {
+    const rel = path.relative(croot, file).split(path.sep);
     if (rel.length === 2 && rel[1].endsWith('.jsonl')) {
       const id = idFor('claude', rel[1].slice(0, -6));
       ensureAgent(id, { engine: 'claude', sid: rel[1].slice(0, -6) });
@@ -363,7 +369,7 @@ function classify(file) {
 
 function readMeta(metaFile) {
   let m; try { m = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { return; }
-  const rel = path.relative(CLAUDE_ROOT, metaFile).split(path.sep);
+  const rel = path.relative(claudeRootOf(metaFile) || CLAUDE_ROOT, metaFile).split(path.sep);
   const id = `${idFor('claude', rel[1])}/${rel[3].slice(6, -10)}`;
   const a = agents.get(id); if (!a) return;
   a.agentType = m.agentType || a.agentType;
@@ -470,6 +476,14 @@ function readRegistry() {
     if (!seen.has(id) && a?.term) { a.term = null; a.closedAt = now(); touch(a); }
   }
   running = seen;
+}
+
+// Sessions run with patchguard: which profile, and how many different things got blocked.
+function readGuards() {
+  for (const [sid, g] of G.scanLogs()) {
+    const a = agents.get('c:' + sid);
+    if (a && JSON.stringify(a.guard) !== JSON.stringify(g)) { a.guard = g; touch(a); }
+  }
 }
 
 // ---------- the one action: bring a session's terminal forward (macOS) ----------
@@ -832,7 +846,20 @@ function route(req, res) {
     showTerminal(decodeURIComponent(term[1])).then(([code, o]) => send(res, code, o), e => send(res, 500, { error: e.message }));
     return;
   }
-  if (req.method !== 'GET') return send(res, 405, { error: 'Patchbay only shows what your agents do. It changes nothing.' });
+  const pg = req.method === 'POST' && p.match(/^\/api\/guard\/profiles\/([a-z0-9][a-z0-9-]{0,39})(\/delete)?$/);
+  // Saving a Patchguard profile: only from Patchbay's own page, like the terminal button.
+  if (pg && req.headers.origin === `http://${req.headers.host}`) {
+    if (pg[2]) { const [code, o] = G.remove(pg[1]); return send(res, code, o); }
+    let body = '', big = false;
+    req.on('data', c => { body += c; if (body.length > 256e3) { big = true; req.destroy(); } });
+    req.on('end', () => {
+      if (big) return;
+      let o; try { o = JSON.parse(body); } catch { return send(res, 400, { errors: ['This profile isn\'t valid JSON.'] }); }
+      try { const [code, r] = G.save(pg[1], o); send(res, code, r); } catch (e) { send(res, 500, { errors: [`Couldn't save it: ${e.message}`] }); }
+    });
+    return;
+  }
+  if (req.method !== 'GET') return send(res, 405, { error: 'Patchbay changes nothing in your agents. It only saves Patchguard profiles, from its own page.' });
   if (p === '/events') {
     res.writeHead(200, { ...HEADERS, 'content-type': 'text/event-stream', 'cache-control': 'no-cache', connection: 'keep-alive' });
     res.write(`data: ${JSON.stringify([snapshot()])}\n\n`);
@@ -850,6 +877,19 @@ function route(req, res) {
     const id = decodeURIComponent(o[1]);
     return loadSession(id).then(ok => ok ? send(res, 200, summary(agents.get(id))) : send(res, 404, { error: 'This session is no longer on this computer.' }),
       () => send(res, 503, { error: 'Could not load the OpenCode session.' }));
+  }
+  if (p === '/api/guard') return send(res, 200, G.overview([...agents.values()].filter(a => a.kind === 'session' && a.engine === 'claude').sort((x, y) => y.lastTs - x.lastTs).map(a => a.cwd)));
+  if (p === '/api/guard/browse') return send(res, 200, G.browse(url.searchParams.get('path'), { files: url.searchParams.has('files'), hidden: url.searchParams.has('hidden') }));
+  if (p === '/api/guard/inventory') {
+    // This starts Claude Code to ask for its list: in Patchbay's own empty folder, or in a folder one of your sessions worked in.
+    const everywhere = url.searchParams.has('everywhere'), cwd = everywhere ? G.everywhereDir() : url.searchParams.get('cwd') || '';
+    if (!everywhere && (![...agents.values()].some(a => a.cwd === cwd) || !fs.existsSync(cwd))) return send(res, 400, { error: 'Pick a project one of your sessions worked in.' });
+    return G.inventory(cwd, url.searchParams.has('fresh')).then(r => send(res, 200, r), e => send(res, 500, { error: e.message }));
+  }
+  const gb = p.match(/^\/api\/guard\/blocks\/(.+)$/);
+  if (gb) {
+    const id = decodeURIComponent(gb[1]), r = id.startsWith('c:') && G.blocks(id.slice(2));
+    return r ? send(res, 200, r) : send(res, 404, { error: 'This session didn\'t run with patchguard.' });
   }
   const rp = p.match(/^\/api\/report\/(.+)$/);
   if (rp) { const r = report(decodeURIComponent(rp[1])); return r ? send(res, 200, r) : send(res, 404, { error: 'Session not found.' }); }
@@ -900,15 +940,19 @@ function start() {
   openCode = oc.watch(LOOKBACK_MS, publishOpenCode, unavailableOpenCode, connectionChanged,
     () => [...agents.values()].filter(a => a.engine === 'opencode').map(a => a.sid));
   watchRoot(CLAUDE_ROOT, 3);
+  const watchVmSessions = () => { for (const r of G.vmSessionRoots()) if (!claudeRoots.includes(r)) { claudeRoots.push(r); watchRoot(r, 3); } };
+  watchVmSessions();
+  setInterval(watchVmSessions, 5000).unref();
   watchRoot(CODEX_ROOT, 4);
   readRegistry();
-  setInterval(readRegistry, 2000);
+  readGuards();
+  setInterval(() => { readRegistry(); readGuards(); }, 2000);
   http.createServer((req, res) => { try { route(req, res); } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: e.message }); } })
     .on('error', e => {
       console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Is Patchbay already running? Pick another port: PORT=4318 npm start` : e.message);
       process.exit(1);
     })
-    .listen(PORT, '127.0.0.1', () => console.log(`Patchbay on http://localhost:${PORT}  (${agents.size} agents from the last ${LOOKBACK_MS / 3600e3} h)`));
+    .listen(PORT, '127.0.0.1', () => G.notePort(PORT) || console.log(`Patchbay on http://localhost:${PORT}  (${agents.size} agents from the last ${LOOKBACK_MS / 3600e3} h)`));
 }
 
 if (require.main === module) start();
