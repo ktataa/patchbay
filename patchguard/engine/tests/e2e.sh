@@ -191,6 +191,14 @@ host "the program folder is unchanged on the Mac" "[ ! -e '$H/tools/pg/cli.js' ]
 host "the folder of runs can't be the project" "(cd \"\$(getconf DARWIN_USER_TEMP_DIR)patchguard-runs\" && HOME='$H' PATCHGUARD_HOME='$G' '$E' run --profile tight -- true </dev/null 2>&1) | grep -q \"note of the runs\""
 for i in 1 2 3 4 5 6 7 8; do host "profile bad$i refused" "! (cd '$P' && HOME='$H' PATCHGUARD_HOME='$G' '$E' run --profile bad$i -- true </dev/null >/dev/null 2>&1)"; done
 
+# Claude Code in the VM: the version patchguard got (here a stand-in), first on the PATH, read only, its updates off. A user
+# name with no sign-in in the keychain: nothing of yours is read.
+mkdir -p "$G/claude-code/9.9.9" && printf '#!/bin/sh\necho "V runs-from $(command -v claude)"\nif (echo x >> /opt/claude-code/claude) 2>/dev/null; then echo "V code-writable yes"; else echo "V code-writable no"; fi\necho "V autoupdater ${DISABLE_AUTOUPDATER:-on}"\n' > "$G/claude-code/9.9.9/claude" && chmod 755 "$G/claude-code/9.9.9/claude"
+out=$(cd "$P" && HOME=$H PATCHGUARD_HOME=$G USER=pg-e2e-nouser PATCHGUARD_CLAUDE_CODE=9.9.9 "$E" run --profile tight -- claude </dev/null 2>&1 | tr -d '\r')
+for e in "runs-from /opt/claude-code/claude" "code-writable no" "autoupdater 1"; do expect "$out" "${e%% *}" "${e#* }"; done
+host "Claude Code's copy is unchanged on the Mac" "! grep -q '^x' '$G/claude-code/9.9.9/claude'"
+host "a version that isn't there as a plain file is refused" "(cd '$P' && HOME='$H' PATCHGUARD_HOME='$G' USER=pg-e2e-nouser PATCHGUARD_CLAUDE_CODE=../9.9.9 '$E' run --profile tight -- claude </dev/null 2>&1) | grep -q 'as a plain file'"
+
 echo "4/6 two runs at once"
 (vm tight 'sleep 2; echo done-a' > "$T/a.out") & a=$!; (vm open 'sleep 2; echo done-b' > "$T/b.out") & b=$!; wait $a $b
 host "both runs finished" "grep -q done-a '$T/a.out' && grep -q done-b '$T/b.out'"

@@ -177,10 +177,22 @@ async function run(argv) {
     if (process.platform !== 'darwin' || process.arch !== 'arm64') fail(`The VM engine needs a Mac with Apple silicon. ${weaker}`);
     const missing = ['target/release/pg-vm', 'target/initrd.cpio', 'kernel/out/Image', 'image/out/rootfs.squashfs', 'image/out/bins.txt'].filter(f => !fs.existsSync(path.join(engine, f)));
     if (missing.length) fail(`The VM engine isn't set up (missing: ${missing.join(', ')}). Run ${path.join(engine, 'setup.sh')} once.\n${weaker}`);
+    // Ready-made files from another version than this code (it moved on without setup.sh): said, never run mismatched.
+    const read = f => { try { return fs.readFileSync(path.join(engine, f), 'utf8'); } catch { return ''; } };
+    const release = /^sha256 (\S+)$/m.exec(read('release.txt'))?.[1], installed = read('target/installed').trim();
+    if (release && installed.startsWith('release ') && installed !== `release ${release}`) fail(`The VM engine's files are from another version than this code. Run ${path.join(engine, 'setup.sh')} again.`);
     // What you keep out but git already holds stays readable through git (git is the agent's): said before it starts.
     const copy = P.inHistory(profile, real(process.cwd()), (c, a) => require('child_process').spawnSync(c, a, { encoding: 'utf8', timeout: 5000 }));
     if (copy) process.stderr.write(copy.startsWith('not checked') ? 'patchguard: couldn\'t check this project\'s git history for a file you keep out (git took too long): the agent can read what git holds.\n' : `patchguard: a file you keep out is in this project's git history (${copy}): the agent can read that copy through git.\n`);
-    const r = require('child_process').spawnSync(path.join(engine, 'target', 'release', 'pg-vm'), ['run', '--profile', name, '--', command, ...args], { stdio: 'inherit' });
+    // Claude Code in the VM: the same version as this Mac's, as its Linux build (claude-code.js).
+    const vmEnv = { ...process.env };
+    if (path.basename(command) === 'claude') {
+      const show = process.stderr.isTTY ? m => process.stderr.write(`\r  ${m}   `) : undefined;
+      try { vmEnv.PATCHGUARD_CLAUDE_CODE = await require('./claude-code').ensure(path.join(P.DIR, 'claude-code'), which('claude'), { log: m => process.stderr.write(`patchguard: ${m}\n`), show }); }
+      catch (e) { fail(e.message); }
+      if (show) process.stderr.write('\r\x1b[K');
+    }
+    const r = require('child_process').spawnSync(path.join(engine, 'target', 'release', 'pg-vm'), ['run', '--profile', name, '--', command, ...args], { stdio: 'inherit', env: vmEnv });
     process.exit(r.status ?? 1);
   }
   process.stderr.write('patchguard: native sandbox (PATCHGUARD_ENGINE=native): its walls are weaker than the VM engine\'s.\n');

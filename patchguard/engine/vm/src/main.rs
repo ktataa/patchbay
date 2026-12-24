@@ -126,7 +126,7 @@ fn guest_env(home: &Path, user: &str, profile: &str) -> Vec<(String, String)> {
     let proxy = format!("http://127.0.0.1:{PROXY_PORT}");
     let mut env: Vec<(String, String)> = [
         ("HOME", s(home)), ("USER", user.into()), ("LOGNAME", user.into()), ("SHELL", "/bin/bash".into()), ("LANG", "C.UTF-8".into()),
-        ("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".into()),
+        ("PATH", format!("{}:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", claude::GUEST_DIR)),
         ("TERM", std::env::var("TERM").unwrap_or_else(|_| "xterm-256color".into())),
         ("HTTP_PROXY", proxy.clone()), ("HTTPS_PROXY", proxy.clone()), ("http_proxy", proxy.clone()), ("https_proxy", proxy),
         ("NO_PROXY", "localhost,127.0.0.1,::1".into()), ("no_proxy", "localhost,127.0.0.1,::1".into()), ("NODE_USE_ENV_PROXY", "1".into()),

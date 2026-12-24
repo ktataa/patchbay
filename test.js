@@ -913,6 +913,46 @@ async function testOpenCode() {
   });
 }
 
+// Claude Code for the VM: this Mac's version, downloaded once and checked against Anthropic's checksums.
+(async () => {
+  const fs = require('fs'), os = require('os'), path = require('path'), zlib = require('zlib'), crypto = require('crypto'), { Readable } = require('stream');
+  const CC = require('./patchguard/claude-code');
+  const t = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-cc-')), dir = path.join(t, 'claude-code'), mac = path.join(t, 'versions', '9.9.9');
+  fs.mkdirSync(path.dirname(mac), { recursive: true }); fs.writeFileSync(mac, '');
+  assert.equal(CC.macVersion(mac), '9.9.9', 'from the native installer\'s path');
+  const bin = Buffer.from('#!/bin/sh\necho linux claude\n'), sum = b => crypto.createHash('sha256').update(b).digest('hex');
+  const zst = typeof zlib.zstdCompressSync === 'function' ? zlib.zstdCompressSync(bin) : null;
+  const served = (files, seen = []) => async url => {
+    seen.push(url);
+    const body = files[url.replace(/^https:\/\/downloads\.claude\.ai\/claude-code-releases\//, '')];
+    if (body === undefined) return { ok: false, status: 404 };
+    const b = Buffer.from(typeof body === 'string' ? body : body);
+    return { ok: true, status: 200, text: async () => b.toString(), body: Readable.toWeb(Readable.from([b])) };
+  };
+  const files = { latest: '9.9.9\n', '9.9.9/manifest.json': JSON.stringify({ platforms: { 'linux-arm64': { checksum: sum(bin) } } }), '9.9.9/linux-arm64/claude': bin,
+    ...(zst ? { '9.9.9/manifest.zst.json': JSON.stringify({ platforms: { 'linux-arm64': { checksum: sum(zst) } } }), '9.9.9/linux-arm64/claude.zst': zst } : {}) };
+  const seen = [];
+  assert.equal(await CC.ensure(dir, mac, { fetch: served(files, seen) }), '9.9.9');
+  assert.deepEqual(fs.readFileSync(path.join(dir, '9.9.9', 'claude')), bin);
+  assert.ok(fs.statSync(path.join(dir, '9.9.9', 'claude')).mode & 0o100);
+  if (zst) assert.ok(seen.some(u => u.endsWith('claude.zst')) && !seen.some(u => u.endsWith('/claude')), 'the compressed build');
+  assert.equal(await CC.ensure(dir, mac, { fetch: async () => { throw new Error('no network needed'); } }), '9.9.9', 'once per version');
+  // A newer version whose download doesn't match its checksum: refused, the one already here used, said so.
+  const mac2 = path.join(t, 'versions', '9.9.10'); fs.writeFileSync(mac2, '');
+  const bad = { '9.9.10/manifest.json': JSON.stringify({ platforms: { 'linux-arm64': { checksum: sum(Buffer.from('other')) } } }), '9.9.10/linux-arm64/claude': bin };
+  const logs = [];
+  assert.equal(await CC.ensure(dir, mac2, { fetch: served(bad), log: m => logs.push(m) }), '9.9.9');
+  assert.ok(!fs.existsSync(path.join(dir, '9.9.10', 'claude')) && logs.some(m => /doesn't match/.test(m)));
+  await assert.rejects(CC.ensure(path.join(t, 'empty'), mac2, { fetch: served(bad) }), /couldn't get Claude Code/);
+  // No Claude Code on this Mac: the latest release.
+  assert.equal(await CC.ensure(path.join(t, 'fresh'), null, { fetch: served(files) }), '9.9.9');
+  // Old versions unused for a week go, the newest few kept.
+  for (const v of ['1.0.1', '1.0.2', '1.0.3', '1.0.4', '1.0.5']) { fs.mkdirSync(path.join(dir, v)); fs.writeFileSync(path.join(dir, v, 'claude'), '', { mode: 0o755 }); }
+  await CC.ensure(dir, mac, { fetch: served(files), now: Date.now() + 8 * 24 * 3600e3 });
+  assert.deepEqual(fs.readdirSync(dir).sort(), ['1.0.3', '1.0.4', '1.0.5', '9.9.9']);
+  fs.rmSync(t, { recursive: true });
+})().catch(e => { console.error(e); process.exit(1); });
+
 // Patchguard's editor: what a project adds to what every project gets, what the agent gets there, and the command to run it.
 {
   const fs = require('fs'), path = require('path');

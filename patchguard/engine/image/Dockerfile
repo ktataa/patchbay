@@ -24,9 +24,7 @@ RUN set -eu \
     && unzip -qj bun-linux-aarch64.zip -d /usr/local/bin && ln -s bun /usr/local/bin/bunx \
     && npm install -g --no-fund --no-audit pnpm@$PNPM yarn@$YARN \
     && cd / && rm -rf /tmp/dl /root/.npm
-# Claude Code's native Linux build, from Anthropic's installer (it checks its own download); updates are off inside.
-RUN curl -fsSL https://claude.ai/install.sh | bash && cp -L /root/.local/bin/claude /usr/local/bin/claude \
-    && rm -rf /root/.local /root/.claude /root/.claude.json && /usr/local/bin/claude --version
+# Claude Code isn't in the image: the VM runs the same version as the Mac's, which patchguard gets (claude-code.js).
 # No way to become root inside: no setuid or setgid program (su, mount, passwd...). The agent runs as the user.
 RUN find / -xdev -type f -perm /6000 -exec chmod ug-s {} + && test -z "$(find / -xdev -type f -perm /6000)"
 # The programs this image has, for the engine (a ticked tool that isn't here is reported, not silently missing).

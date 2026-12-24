@@ -276,9 +276,8 @@ pub fn readable(path: &Path, home: &Path, data: &Path) -> Option<String> {
 }
 
 /// Why a folder can't be shared so (with `write`), or None. The same rules as Patchbay's, enforced here too: a profile
-/// can be written by hand. `path` is real (see `real`), and so are `home` and `own`'s folders. `project`: the folder
-/// patchguard runs in, which you chose by running it there: writable wherever it is, but for the system's own folders.
-fn refuse(path: &Path, write: bool, project: bool, home: &Path, own: &Own) -> Option<String> {
+/// can be written by hand. `path` is real (see `real`), and so are `home` and `own`'s folders.
+fn refuse(path: &Path, write: bool, home: &Path, own: &Own) -> Option<String> {
     if let Some(why) = readable(path, home, own.data) { return Some(why); }
     let shown = path.display();
     if under(path, own.runs) || under(own.runs, path) { return Some(format!("{shown} holds Patchguard's note of the runs going on: it is never shared.")); }
@@ -398,7 +397,7 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     if under(home, cwd) {
         return Err("run patchguard from a project folder: here, the agent would get your whole home folder.".into());
     }
-    if let Some(why) = refuse(cwd, p.project != "read", true, home, own) { return Err(format!("this folder can't be the project: {why}")); }
+    if let Some(why) = refuse(cwd, p.project != "read", home, own) { return Err(format!("this folder can't be the project: {why}")); }
     let mut plan = Plan::default();
     let all = !matches!(p.folder_access.as_str(), "project" | "chosen");
     let chosen_tools = p.cli_access == "chosen";
@@ -414,7 +413,7 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     if p.folder_access == "chosen" {
         for f in &p.folders {
             let Some(path) = expand(&f.path, home).map(|q| real(&q)) else { return Err(format!("\"{}\": write folders from / or from ~/.", f.path)) };
-            if let Some(why) = refuse(&path, f.write, false, home, own) { return Err(why); }
+            if let Some(why) = refuse(&path, f.write, home, own) { return Err(why); }
             shares.push(Share { path, write: f.write });
         }
     }
@@ -423,7 +422,7 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     for r in &ticked {
         for (list, layer) in [(&r.read, false), (&r.write, true)] {
             for q in list.iter().filter_map(|q| expand(q, home)).map(|q| real(&q)) {
-                if let Some(why) = refuse(&q, false, false, home, own) { return Err(format!("{} needs {}, which can't be shared: {why}", r.id, q.display())); }
+                if let Some(why) = refuse(&q, false, home, own) { return Err(format!("{} needs {}, which can't be shared: {why}", r.id, q.display())); }
                 if layer {
                     if !seed(&q, &mut plan.copies) { plan.warnings.push(format!("{} is too big to copy into the VM: {} starts with it empty there.", q.display(), r.id)); }
                     plan.layers.push(q);

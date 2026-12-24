@@ -38,6 +38,27 @@ fn note(profile: &str) -> String {
     format!("You are running inside the Patchguard VM, profile \"{profile}\". Only what the profile shares exists here; the internet goes through Patchguard's proxy, and this computer's servers are at {} when the profile opens them. When something is refused (a 403 from the proxy, a missing folder or program), this profile refused it: don't try to get around it. Tell the user what was refused, so they can open it in Patchbay under Patchguard.", crate::proxy::LOCAL_NAME)
 }
 
+/// Where Claude Code is in the VM: first on its PATH.
+pub const GUEST_DIR: &str = "/opt/claude-code";
+
+/// The folder of the Claude Code the VM runs: the version patchguard named (PATCHGUARD_CLAUDE_CODE), else the newest one
+/// it got. Only a plain file in Patchguard's own folder, never a link.
+fn code_dir(dir: &Path) -> Result<PathBuf, String> {
+    let root = dir.join("claude-code");
+    let ok = |v: &str| v.starts_with(|c: char| c.is_ascii_digit()) && !v.contains("..") && v.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+        && fs::symlink_metadata(root.join(v).join("claude")).is_ok_and(|m| m.is_file());
+    let version = match std::env::var("PATCHGUARD_CLAUDE_CODE") {
+        Ok(v) if ok(&v) => v,
+        Ok(v) => return Err(format!("Claude Code {v} isn't in {} as a plain file: run it through patchguard, which gets it.", root.display())),
+        Err(_) => {
+            let num = |v: &str| v.split(['.', '-']).take(3).map(|n| n.parse::<u64>().unwrap_or(0)).collect::<Vec<_>>();
+            fs::read_dir(&root).into_iter().flatten().flatten().filter_map(|e| e.file_name().into_string().ok()).filter(|v| ok(v))
+                .max_by_key(|v| num(v)).ok_or_else(|| format!("there is no Claude Code for the VM in {} yet: start it with patchguard claude, which gets it.", root.display()))?
+        }
+    };
+    Ok(root.join(version))
+}
+
 /// `conf_files`: the run's folder of files the VM copies in.
 pub fn prepare(p: &Profile, args: &[String], sid: &str, cwd: &Path, home: &Path, dir: &Path, conf_files: &Path) -> Result<Setup, String> {
     let c = &p.claude;
@@ -56,6 +77,8 @@ pub fn prepare(p: &Profile, args: &[String], sid: &str, cwd: &Path, home: &Path,
     }
     let mut setup = Setup { shares: vec![], files: vec![], hidden: vec![], argv: vec!["claude".into()] };
     let share = |name: &str, host: PathBuf, guest: PathBuf, write: bool, setup: &mut Setup| setup.shares.push((Mount { name: name.to_string(), guest: s(&guest), write }, host));
+    // Claude Code itself: the Linux build of the Mac's version, which patchguard gets (claude-code.js), read only.
+    share("claude-code", code_dir(dir)?, PathBuf::from(GUEST_DIR), false, &mut setup);
     // The sessions stay in this private folder (projects/ in it), never in your real ~/.claude: a session written in the
     // VM can't be resumed outside it by mistake (`claude -c` on the Mac doesn't see it). Patchbay reads them here.
     share("claude", state.clone(), mac_claude.clone(), true, &mut setup);
@@ -204,7 +227,12 @@ mod tests {
         fs::write(home.join(".claude.json"), serde_json::to_string(&json!({"mcpServers":{"db":{"command":"db","env":{"TOKEN":"t"}},"other":{"command":"o","env":{"KEY":"k"}}},
             "projects":{ s(&cwd): {"mcpServers":{"local":{"command":"l"}}}, "/elsewhere": {"x":1} }})).unwrap()).unwrap();
         let p: Profile = serde_json::from_value(json!({"name":"t","claude":{"extras":"chosen","mcp":[{"name":"db","dir":""}],"skills":[{"name":"a","dir":"","paths":[s(&home.join(".claude/skills/a"))]},{"name":"p1","dir":s(&cwd),"paths":[s(&cwd.join(".claude/skills/p1"))]}],"plugins":["x@m"]}})).unwrap();
+        // Claude Code for the VM: none yet is said; then the newest one there, read only, first on the VM's PATH.
+        assert!(prepare(&p, &[], "sid", &cwd, &home, &dir, &conf).err().is_some_and(|e| e.contains("no Claude Code for the VM")));
+        for v in ["2.1.9", "2.1.10"] { fs::create_dir_all(dir.join("claude-code").join(v)).unwrap(); fs::write(dir.join("claude-code").join(v).join("claude"), "").unwrap(); }
+        fs::create_dir_all(dir.join("claude-code/9.9.9/claude")).unwrap(); // a folder, not a file: never taken
         let st = prepare(&p, &[], "sid", &cwd, &home, &dir, &conf).unwrap();
+        assert!(st.shares.iter().any(|(m, h)| m.guest == GUEST_DIR && !m.write && h == &dir.join("claude-code/2.1.10")), "the newest, by number");
         assert!(st.shares.iter().any(|(_, h)| h == &home.join(".claude/skills/a")) && !st.shares.iter().any(|(_, h)| h == &home.join(".claude/skills")), "only chosen skills");
         assert_eq!(st.hidden, vec![cwd.join(".claude/skills/p2")]);
         let cfg: Value = serde_json::from_str(&fs::read_to_string(conf.join("claude.json")).unwrap()).unwrap();
