@@ -21,7 +21,17 @@ pub struct Setup {
     pub argv: Vec<String>,
 }
 
-fn read_json(p: &Path) -> Value { fs::read_to_string(p).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null) }
+/// A settings file as JSON (Null if it isn't one): a regular file only, opened without waiting (a FIFO in its place would
+/// hang the run), and, in the project the agent writes (`follow` false), never through a link.
+fn read_json(p: &Path, follow: bool) -> Value {
+    use std::io::Read;
+    use std::os::unix::fs::OpenOptionsExt;
+    let flags = libc::O_NONBLOCK | if follow { 0 } else { libc::O_NOFOLLOW };
+    let Ok(mut f) = fs::OpenOptions::new().read(true).custom_flags(flags).open(p) else { return Value::Null };
+    let mut text = String::new();
+    if !f.metadata().is_ok_and(|m| m.is_file()) || f.read_to_string(&mut text).is_err() { return Value::Null; }
+    serde_json::from_str(&text).unwrap_or(Value::Null)
+}
 
 /// The note Claude Code gets, so a refusal isn't taken for a broken machine.
 fn note(profile: &str) -> String {
@@ -65,10 +75,16 @@ pub fn prepare(p: &Profile, args: &[String], sid: &str, cwd: &Path, home: &Path,
             for e in entries.flatten() { if !picked.contains(&e.path()) { setup.hidden.push(e.path()); } }
         }
     }
+    // What you keep out (hidden) inside these folders of yours (a skill, an agent): hidden there too, whatever the
+    // profile shares otherwise.
+    for k in p.keep_out.iter().filter(|k| k.mode != "read") {
+        let Some(q) = expand(&k.path, home).map(|q| crate::plan::real(&q)) else { continue };
+        if q.symlink_metadata().is_ok() && setup.shares.iter().any(|(m, host)| !m.write && q.starts_with(host)) { setup.hidden.push(q); }
+    }
 
     // ~/.claude.json: this project only; with "only the ones I choose", only the chosen MCP servers' settings.
     // None on the Mac yet: an empty one, so Claude Code in the VM doesn't take its own private folder for a broken install.
-    let mut cfg = match read_json(&home.join(".claude.json")) { Value::Null => json!({}), v => v };
+    let mut cfg = match read_json(&home.join(".claude.json"), true) { Value::Null => json!({}), v => v };
     if cfg.is_object() {
         let mine = cfg["projects"].get(s(cwd)).cloned();
         cfg["projects"] = json!({});
@@ -86,8 +102,8 @@ pub fn prepare(p: &Profile, args: &[String], sid: &str, cwd: &Path, home: &Path,
     let mut settings = Map::new();
     if !c.hooks { settings.insert("disableAllHooks".into(), json!(true)); }
     if chosen {
-        let installed = read_json(&mac_claude.join("plugins/installed_plugins.json"));
-        let known = read_json(&mac_claude.join("settings.json"));
+        let installed = read_json(&mac_claude.join("plugins/installed_plugins.json"), true);
+        let known = read_json(&mac_claude.join("settings.json"), true);
         let ids: Vec<String> = installed["plugins"].as_object().into_iter().flat_map(|o| o.keys().cloned())
             .chain(known["enabledPlugins"].as_object().into_iter().flat_map(|o| o.keys().cloned())).collect();
         let on: Map<String, Value> = ids.into_iter().map(|id| { let v = c.plugins.contains(&id); (id, json!(v)) }).collect();
@@ -120,7 +136,7 @@ pub fn resumes(args: &[String]) -> bool {
 
 /// The chosen MCP servers' definitions: yours (~/.claude.json), this project's (there, or in its .mcp.json).
 fn mcp_servers(chosen: &[Item], cfg: &Value, cwd: &Path) -> Map<String, Value> {
-    let project_file = read_json(&cwd.join(".mcp.json"));
+    let project_file = read_json(&cwd.join(".mcp.json"), false);
     let mut out = Map::new();
     for m in chosen {
         let def = if m.dir.is_empty() { cfg["mcpServers"].get(&m.name) } else if m.dir == s(cwd) { cfg["projects"][s(cwd)]["mcpServers"].get(&m.name).or_else(|| project_file["mcpServers"].get(&m.name)) } else { None };
@@ -201,6 +217,14 @@ mod tests {
         let conn: Profile = serde_json::from_value(json!({"name":"t","claude":{"extras":"chosen","mcp":[{"name":"claude.ai Canva","dir":""}]}})).unwrap();
         assert!(prepare(&conn, &[], "sid", &cwd, &home, &dir, &conf).is_err());
         assert!(resumes(&["-c".into()]) && !resumes(&["-p".into()]));
+        // A skill you keep out is hidden in Claude Code's shared folder of skills, whatever the folders the profile shares.
+        let k: Profile = serde_json::from_value(json!({"name":"k","folderAccess":"project","keepOut":[{"path":"~/.claude/skills/b","mode":"hide"}]})).unwrap();
+        let st = prepare(&k, &[], "sid", &cwd, &home, &dir, &conf).unwrap();
+        assert!(st.hidden.contains(&home.join(".claude/skills/b")));
+        // A FIFO where a settings file should be: read as nothing, at once (the run doesn't hang).
+        let fifo = base.join("fifo.json");
+        assert_eq!(unsafe { libc::mkfifo(std::ffi::CString::new(fifo.to_string_lossy().as_bytes()).unwrap().as_ptr(), 0o600) }, 0);
+        assert_eq!(read_json(&fifo, false), Value::Null);
         fs::remove_dir_all(base).unwrap();
     }
 }

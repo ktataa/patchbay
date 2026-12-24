@@ -78,6 +78,14 @@ function programPaths(bin) {
   }
   return [...out];
 }
+// A script tool runs through an interpreter that stays allowed (npm through Node): the package it comes in can't be read
+// either, so it can't be started that way. A Node package (inside a node_modules folder) or a Homebrew formula's folder.
+function packageOf(file) {
+  const f = real(file), brew = /^(\/opt\/homebrew|\/usr\/local)\/Cellar\/[^/]+/.exec(f);
+  if (brew) return brew[0];
+  for (let d = path.dirname(f); d.includes(`${path.sep}node_modules${path.sep}`); d = path.dirname(d)) if (fs.existsSync(path.join(d, 'package.json'))) return d;
+  return null;
+}
 // What a script runs on, from its first line ("#!/usr/bin/env python3", "#!/opt/.../python"): an allowed tool keeps it.
 function runsOn(file, depth = 0) {
   if (depth > 3) return [];
@@ -133,7 +141,7 @@ function descendants(root) {
 // What Claude Code has in this folder: from the cache while nothing that decides it changed, else asked again, from inside
 // the sandbox, so a project's MCP servers never start outside its walls just to be listed. No model is called.
 // claude.ai connectors aren't in any local file: a profile that uses one asks every time.
-async function inventory(SandboxManager, base, cwd, bin, env, profile, home) {
+async function inventory(SandboxManager, base, rules, cwd, bin, env, profile, home) {
   const file = path.join(P.DIR, 'cache', require('crypto').createHash('sha256').update(cwd).digest('hex').slice(0, 24) + '.json');
   const key = P.inventoryKey(cwd, bin, home), connectors = profile.claude.mcp.some(m => /^claude\.ai /.test(m.name));
   if (!connectors) {
@@ -141,7 +149,9 @@ async function inventory(SandboxManager, base, cwd, bin, env, profile, home) {
   }
   process.stderr.write('patchguard: checking what Claude Code has in this folder…\n');
   const cmd = [bin, '-p', '/cost', '--output-format', 'stream-json', '--verbose', '--no-session-persistence', '--settings', '{"disableAllHooks":true}'].map(quote).join(' ');
-  const wrapped = await SandboxManager.wrapWithSandbox(cmd + ' < /dev/null', undefined, base);
+  // In the same walls as the agent: its forbidden tools and Patchbay's ports closed too (its MCP servers start here).
+  const wrapped = P.addRules(await SandboxManager.wrapWithSandbox(cmd + ' < /dev/null', undefined, base), rules);
+  if (!wrapped) return null;
   const out = await new Promise(ok => exec(wrapped, { cwd, env, timeout: 90000, maxBuffer: 32 << 20 }, (err, stdout) => ok(String(stdout || ''))));
   let init = null;
   for (const l of out.split('\n')) { try { const d = JSON.parse(l); if (d.type === 'system' && d.subtype === 'init') { init = d; break; } } catch {} }
@@ -167,6 +177,9 @@ async function run(argv) {
     if (process.platform !== 'darwin' || process.arch !== 'arm64') fail(`The VM engine needs a Mac with Apple silicon. ${weaker}`);
     const missing = ['target/release/pg-vm', 'target/initrd.cpio', 'kernel/out/Image', 'image/out/rootfs.squashfs', 'image/out/bins.txt'].filter(f => !fs.existsSync(path.join(engine, f)));
     if (missing.length) fail(`The VM engine isn't set up (missing: ${missing.join(', ')}). Run ${path.join(engine, 'setup.sh')} once.\n${weaker}`);
+    // What you keep out but git already holds stays readable through git (git is the agent's): said before it starts.
+    const copy = P.inHistory(profile, real(process.cwd()), (c, a) => require('child_process').spawnSync(c, a, { encoding: 'utf8', timeout: 5000 }));
+    if (copy) process.stderr.write(copy.startsWith('not checked') ? 'patchguard: couldn\'t check this project\'s git history for a file you keep out (git took too long): the agent can read what git holds.\n' : `patchguard: a file you keep out is in this project's git history (${copy}): the agent can read that copy through git.\n`);
     const r = require('child_process').spawnSync(path.join(engine, 'target', 'release', 'pg-vm'), ['run', '--profile', name, '--', command, ...args], { stdio: 'inherit' });
     process.exit(r.status ?? 1);
   }
@@ -211,7 +224,7 @@ async function run(argv) {
   // Its own temp folder, for every program: the shared ones stay hidden with folders you choose.
   Object.assign(env, { PATCHGUARD_PROFILE: name, CLAUDE_CODE_TMPDIR: tmp, TMPDIR: tmp + '/' });
   const copy = P.inHistory(profile, cwd, (c, a) => require('child_process').spawnSync(c, a, { encoding: 'utf8', timeout: 5000 }));
-  if (copy) process.stderr.write(`patchguard: a file you keep out is in this project's git history (commit ${copy}): the agent can read that copy in .git.\n`);
+  if (copy) process.stderr.write(copy.startsWith('not checked') ? 'patchguard: couldn\'t check this project\'s git history for a file you keep out (git took too long): the agent can read what git holds.\n' : `patchguard: a file you keep out is in this project's git history (${copy}): the agent can read that copy through git.\n`);
   if (agent === 'claude') env.CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC = '1'; // no update checks or telemetry: they would only show up as blocks
 
   // The session's id, known before it starts: its own records get opened, and Patchbay knows which session the blocks are on.
@@ -240,21 +253,24 @@ async function run(argv) {
   // Every site, minus this computer: see allowSite. This computer's addresses are read once, at start.
   const ownAddresses = Object.values(os.networkInterfaces()).flat().map(i => i.address);
   await SandboxManager.initialize(base, async ({ host }) => P.allowSite(profile, host, ownAddresses), true);
-  // With "only the ones I choose", what Claude Code has here and wasn't chosen gets closed, added-later things included.
-  let plan = {};
-  if (agent === 'claude' && profile.claude.extras === 'chosen') {
-    const inv = await inventory(SandboxManager, base, cwd, bin, env, profile, home);
-    if (!inv) fail('Couldn\'t read what Claude Code has in this folder, so what you didn\'t choose couldn\'t be closed. Nothing was started.\nCheck that claude runs here, then try again.');
-    plan = P.launchPlan(profile, inv, cwd, P.projectExtras(cwd, home));
-  }
-  // The tools that may not run: every copy of them, unreadable and unable to start. What an allowed tool runs on stays
-  // allowed (Homebrew's aws is a Python script: forbidding Python would forbid it too), and patchguard says so.
+  // The tools that may not run: every copy of them, and the package a script tool comes in, unreadable and unable to start.
+  // What an allowed tool runs on stays allowed (Homebrew's aws is a Python script: forbidding Python would forbid it too),
+  // and patchguard says so.
   const keep = new Set(P.allowedBins(profile).flatMap(programPaths).flatMap(f => [f, real(f), ...runsOn(f)]));
-  const blockedPaths = [...new Set(P.blockedBins(profile).flatMap(programPaths))];
-  const execDeny = [...blockedPaths.filter(q => !keep.has(q) && !keep.has(real(q))), ...(gate ? ['/usr/bin/security'] : [])];
+  const blockedPaths = [...new Set(P.blockedBins(profile).flatMap(programPaths))].filter(q => !keep.has(q) && !keep.has(real(q)));
+  const packages = [...new Set(blockedPaths.map(packageOf))].filter(r => r && ![...keep].some(k => k === r || k.startsWith(r + path.sep)));
+  const execDeny = [...blockedPaths, ...packages, ...(gate ? ['/usr/bin/security'] : [])];
   const blockedNames = [];
   for (const b of P.blockedBins(profile)) if (programPaths(b).some(q => keep.has(q) || keep.has(real(q)))) process.stderr.write(`patchguard: ${b} stays allowed: a tool you allowed runs on it.\n`);
     else blockedNames.push(b);
+  const rules = [...P.programRules(execDeny, blockedNames), ...(process.platform === 'darwin' ? P.localRules(profile, P.patchbayPorts()) : [])];
+  // With "only the ones I choose", what Claude Code has here and wasn't chosen gets closed, added-later things included.
+  let plan = {};
+  if (agent === 'claude' && profile.claude.extras === 'chosen') {
+    const inv = await inventory(SandboxManager, P.toSrt(profile, { ...ctx, execDeny }), rules, cwd, bin, env, profile, home);
+    if (!inv) fail('Couldn\'t read what Claude Code has in this folder, so what you didn\'t choose couldn\'t be closed. Nothing was started.\nCheck that claude runs here, then try again.');
+    plan = P.launchPlan(profile, inv, cwd, P.projectExtras(cwd, home));
+  }
   const config = P.toSrt(profile, { ...ctx, skillDeny: plan.skillDeny, execDeny });
   // Blocks: the store keeps only its latest entries, so new ones are counted from its running total.
   // Counting starts now: what the list's check ran into above isn't the agent's doing.
@@ -285,7 +301,6 @@ async function run(argv) {
     log({ type: 'session', sid });
   }
   const line = [command, ...extra, ...args].map(quote).join(' ');
-  const rules = [...P.programRules(execDeny, blockedNames), ...(process.platform === 'darwin' ? P.localRules(profile, P.patchbayPorts()) : [])];
   const wrapped = P.addRules(await SandboxManager.wrapWithSandbox(line, undefined, config), rules);
   if (!wrapped) fail('Couldn\'t forbid the command-line tools this profile leaves unticked, so nothing was started. Forbidding tools works on macOS only for now.');
   const child = spawn(wrapped, { shell: true, stdio: 'inherit', env });

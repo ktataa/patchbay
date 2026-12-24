@@ -38,7 +38,11 @@ pub fn is_this_computer(ip: IpAddr, own: &[IpAddr]) -> bool {
         IpAddr::V4(v) => { let o = v.octets(); v.is_loopback() || v.is_unspecified() || v.is_link_local() || v.is_multicast() || v.is_broadcast() || o[0] == 0 || o[0] >= 240 }
         IpAddr::V6(v) => {
             let s = v.segments();
-            let embedded = v.to_ipv4_mapped().or_else(|| (s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0]).then(|| Ipv4Addr::new((s[6] >> 8) as u8, s[6] as u8, (s[7] >> 8) as u8, s[7] as u8)));
+            // IPv4 carried in IPv6: mapped, compatible, NAT64 (64:ff9b::/96 and the local-use 64:ff9b:1::/48), 6to4 (2002::/16).
+            let v4 = |hi: u16, lo: u16| Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8);
+            let embedded = v.to_ipv4_mapped()
+                .or_else(|| (s[..6] == [0, 0, 0, 0, 0, 0] || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] || s[..3] == [0x64, 0xff9b, 1]).then(|| v4(s[6], s[7])))
+                .or_else(|| (s[0] == 0x2002).then(|| v4(s[1], s[2])));
             if let Some(v4) = embedded { return is_this_computer(IpAddr::V4(v4), own) || v.is_loopback() || v.is_unspecified(); }
             v.is_loopback() || v.is_unspecified() || v.is_multicast() || (s[0] & 0xffc0) == 0xfe80
         }
@@ -166,7 +170,8 @@ pub fn serve(mut vm: File, policy: Arc<NetPolicy>, log: Arc<Log>) {
         Ok(a) => a,
         Err(why) => {
             // Patchbay's names: an "internet" refusal names the site (and its port, unless 443), so it can suggest it.
-            let (kind, target) = if host.eq_ignore_ascii_case(LOCAL_NAME) { ("local", format!("{host}:{port}")) } else if port == 443 { ("internet", host.clone()) } else { ("internet", format!("{host}:{port}")) };
+            let named = host.trim_end_matches('.').to_ascii_lowercase();
+            let (kind, target) = if named == LOCAL_NAME { ("local", format!("{named}:{port}")) } else if port == 443 { ("internet", host.clone()) } else { ("internet", format!("{host}:{port}")) };
             log.block(kind, &target, &why);
             let _ = vm.write_all(format!("HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\npatchguard: {why}\n").as_bytes());
             return;
@@ -259,7 +264,7 @@ mod tests {
         let own: Vec<IpAddr> = vec!["10.0.0.7".parse().unwrap()];
         let all = pol(true);
         // This computer, in every spelling, is refused; a name that leads to it too.
-        for h in ["localhost", "a.localhost", "127.0.0.1", "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "[::1]", "::ffff:127.0.0.1", "::ffff:7f00:1", "0.0.0.0", "169.254.169.254", "fe80::1", "64:ff9b::7f00:1", "::127.0.0.1", "10.0.0.7", "224.0.0.1"] {
+        for h in ["64:ff9b:1::7f00:1", "2002:7f00:1::", "2002:a00:7::", "localhost", "a.localhost", "127.0.0.1", "127.1", "2130706433", "0x7f.1", "0177.0.0.1", "[::1]", "::ffff:127.0.0.1", "::ffff:7f00:1", "0.0.0.0", "169.254.169.254", "fe80::1", "64:ff9b::7f00:1", "::127.0.0.1", "10.0.0.7", "224.0.0.1"] {
             assert!(decide(&all, h, 80, &own, &public).is_err(), "{h}");
         }
         assert!(decide(&all, "rebind.example", 443, &own, &local).is_err());

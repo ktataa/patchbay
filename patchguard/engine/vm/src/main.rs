@@ -77,7 +77,11 @@ fn runs_dir() -> PathBuf {
 
 /// This run in that folder: its profile and its shares, locked as long as the run lives (a run that ended without
 /// removing its entry leaves it unlocked). Written aside, locked, then put in place: an entry never shows unlocked.
-fn register(plan: &plan::Plan, profile: &str) -> Result<(fs::File, PathBuf), String> {
+/// This run's note in the folder of runs, removed when the run ends.
+struct Registered(#[allow(dead_code)] fs::File, PathBuf);
+impl Drop for Registered { fn drop(&mut self) { let _ = fs::remove_file(&self.1); } }
+
+fn register(shares: &[(bool, PathBuf)], profile: &str) -> Result<Registered, String> {
     use std::io::Write;
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
     let dir = runs_dir();
@@ -87,19 +91,18 @@ fn register(plan: &plan::Plan, profile: &str) -> Result<(fs::File, PathBuf), Str
     let fail = |e: std::io::Error| format!("can't note this run in {}: {e}", dir.display());
     let mut f = fs::OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).custom_flags(libc::O_NOFOLLOW).open(&aside).map_err(fail)?;
     if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 { return Err(fail(std::io::Error::last_os_error())); }
-    let shares = plan.shares.iter().map(|sh| format!("{}\t{}\n", if sh.write { "w" } else { "r" }, s(&sh.path))).collect::<String>();
+    let shares = shares.iter().map(|(w, p)| format!("{}\t{}\n", if *w { "w" } else { "r" }, s(p))).collect::<String>();
     f.write_all(format!("{profile}\n{shares}").as_bytes()).map_err(fail)?;
     fs::rename(&aside, &at).map_err(fail)?;
-    Ok((f, at))
+    Ok(Registered(f, at))
 }
 
 /// Another live run that could swap one of this run's shared folders for a link while it starts, or the other way round:
 /// a folder holding a share, inside a folder the other run can write. Apple's file sharing opens a share by its path
 /// when the VM starts; swapped just then, the share would be another folder (a locked .git/hooks, say). Each run
 /// registers before looking at the others, so two runs starting together see each other.
-fn crossing(plan: &plan::Plan) -> Option<String> {
+fn crossing(mine: &[(bool, PathBuf)]) -> Option<String> {
     let me = std::process::id().to_string();
-    let mine: Vec<(bool, PathBuf)> = plan.shares.iter().map(|s| (s.write, s.path.clone())).collect();
     let holds = |a: &[(bool, PathBuf)], b: &[(bool, PathBuf)]| a.iter().any(|(_, s)| s.parent().is_some_and(|up| b.iter().any(|(w, x)| *w && up.starts_with(x))));
     for e in fs::read_dir(runs_dir()).into_iter().flatten().flatten() {
         let name = e.file_name().to_string_lossy().into_owned();
@@ -112,7 +115,7 @@ fn crossing(plan: &plan::Plan) -> Option<String> {
         let mut lines = text.lines();
         let profile = lines.next().unwrap_or_default().to_string();
         let theirs: Vec<(bool, PathBuf)> = lines.filter_map(|l| l.split_once('\t').map(|(k, v)| (k == "w", PathBuf::from(v)))).collect();
-        if holds(&mine, &theirs) || holds(&theirs, &mine) { return Some(profile); }
+        if holds(mine, &theirs) || holds(&theirs, mine) { return Some(profile); }
     }
     None
 }
@@ -131,7 +134,11 @@ fn guest_env(home: &Path, user: &str, profile: &str) -> Vec<(String, String)> {
     ].into_iter().map(|(k, v)| (k.to_string(), v)).collect();
     if let Ok(c) = std::env::var("COLORTERM") { env.push(("COLORTERM".into(), c)); }
     for (k, v) in std::env::vars() {
-        let claude_own = k.starts_with("ANTHROPIC_") || (k.starts_with("CLAUDE_CODE_") && !k.starts_with("CLAUDE_CODE_SESSION") && !matches!(k.as_str(), "CLAUDE_CODE_ENTRYPOINT" | "CLAUDE_CODE_EXECPATH" | "CLAUDE_CODE_TMPDIR"));
+        // Only how Claude Code reaches its API and which model it uses: never a variable a Claude Code session on the Mac
+        // sets for its own children (its messaging token and socket, its session), which would pass with a prefix.
+        let claude_own = k.starts_with("ANTHROPIC_") || matches!(k.as_str(), "CLAUDE_CODE_USE_BEDROCK" | "CLAUDE_CODE_USE_VERTEX"
+            | "CLAUDE_CODE_SKIP_BEDROCK_AUTH" | "CLAUDE_CODE_SKIP_VERTEX_AUTH" | "CLAUDE_CODE_OAUTH_TOKEN" | "CLAUDE_CODE_MAX_OUTPUT_TOKENS"
+            | "CLAUDE_CODE_SUBAGENT_MODEL" | "CLAUDE_CODE_API_KEY_HELPER_TTL_MS" | "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC");
         if claude_own && !env.iter().any(|(e, _)| e == &k) { env.push((k, v)); }
     }
     env
@@ -149,7 +156,7 @@ fn check_after(plan: &plan::Plan, log: &proxy::Log) {
     for (p, dev, ino, sum) in &plan.locked_ids {
         if plan::identity(p) != Some((*dev, *ino)) { warn(p, "was replaced during the run, though the profile keeps it read only") } else if sum.is_some() && plan::fingerprint(p) != *sum { warn(p, "was changed during the run, though the profile keeps it read only") }
     }
-    if let Some(p) = moved_share(plan) { warn(&p, "was replaced during the run, by something outside the VM: what the VM wrote there may be elsewhere") }
+    if let Some(p) = moved_share(&plan.share_ids) { warn(&p, "was replaced during the run, by something outside the VM: what the VM wrote there may be elsewhere") }
 }
 
 /// A file the plan chose, copied for the VM if it is still that file: opened without following a link, a regular file,
@@ -162,8 +169,8 @@ fn copy_planned(from: &Path, to: &Path) -> bool {
 }
 
 /// A share that isn't the folder the plan checked any more (replaced, or its path now leads elsewhere).
-fn moved_share(plan: &plan::Plan) -> Option<PathBuf> {
-    plan.share_ids.iter().find(|(p, dev, ino)| plan::identity(p) != Some((*dev, *ino)) || plan::real(p) != *p).map(|(p, _, _)| p.clone())
+fn moved_share(ids: &[(PathBuf, u64, u64)]) -> Option<PathBuf> {
+    ids.iter().find(|(p, dev, ino)| plan::identity(p) != Some((*dev, *ino)) || plan::real(p) != *p).map(|(p, _, _)| p.clone())
 }
 
 fn run() -> Result<i32, String> {
@@ -194,30 +201,28 @@ fn run() -> Result<i32, String> {
 
     // Patchguard's program: the engine's folder, and the one holding it (the patchguard command, beside it).
     let program = plan::real(engine.parent().unwrap_or(&engine));
-    let plan = plan::make(&profile, &cwd, &home, &plan::Own { data: &dir, program: &program }, &patchbay_ports(&dir), &plan::recipes(), &image_bins)?;
+    let runs = plan::real(&runs_dir());
+    let plan = plan::make(&profile, &cwd, &home, &plan::Own { data: &dir, program: &program, runs: &runs }, &patchbay_ports(&dir), &plan::recipes(), &image_bins)?;
     for w in &plan.warnings { eprintln!("patchguard: {w}"); }
     let user = std::env::var("USER").unwrap_or_default();
     if user.is_empty() || !user.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c)) { return Err("USER isn't a plain user name".into()); }
 
     // This run's private folder: what the VM's first program reads, the files it copies in, the exit code it writes.
     let others = live_runs(&dir);
+    // A sign-in copy a run left when it was killed (its end never came): erased, unless a live run of that profile uses it
+    // (this run's own profile included: its copy, if it needs one, is written anew).
+    for e in fs::read_dir(dir.join("state")).into_iter().flatten().flatten() {
+        let profile = e.file_name().to_string_lossy().into_owned();
+        if !others.contains(&profile) { let _ = fs::remove_file(e.path().join("claude/.credentials.json")); }
+    }
     let run = dir.join("run").join(std::process::id().to_string());
     let conf = run.join("conf");
     fs::create_dir_all(conf.join("files")).map_err(|e| format!("can't create {}: {e}", conf.display()))?;
     for d in [dir.join("run"), run.clone()] { let _ = fs::set_permissions(&d, std::os::unix::fs::PermissionsExt::from_mode(0o700)); }
     let _ = fs::write(run.join("profile"), &name);
-    let registered = register(&plan, &name);
-    let unregister = || if let Ok((_, at)) = &registered { let _ = fs::remove_file(at); };
-    if let Err(e) = &registered { let _ = fs::remove_dir_all(&run); return Err(e.clone()); }
-    if let Some(other) = crossing(&plan) {
-        unregister();
-        let _ = fs::remove_dir_all(&run);
-        return Err(format!("a run of profile \"{other}\" can write a folder holding one of this run's shared folders (or this run, one of its): they can't start together. Start this one when it has ended."));
-    }
     let ctx = Ctx { profile: &profile, plan: &plan, command: &command, cwd: &cwd, home: &home, dir: &dir, conf: &conf, user: &user, shared_login: others.contains(&name) };
     let result = launch(&ctx, paths);
     let _ = fs::remove_dir_all(&run);
-    unregister();
     result
 }
 
@@ -242,6 +247,15 @@ fn launch(x: &Ctx, paths: Paths) -> Result<i32, String> {
         hidden.extend(strs(&c.hidden));
         argv = c.argv;
     }
+    // Every share, Claude Code's included: noted in the folder of runs (so none can be swapped by another run while this
+    // one starts), and its identity now, checked again just before the VM starts.
+    let mine: Vec<(bool, PathBuf)> = shares.iter().map(|(m, p)| (m.write, p.clone())).collect();
+    let _registered = register(&mine, &x.profile.name)?;
+    if let Some(other) = crossing(&mine) {
+        return Err(format!("a run of profile \"{other}\" can write a folder holding one of this run's shared folders (or this run, one of its): they can't start together. Start this one when it has ended."));
+    }
+    let ids: Vec<(PathBuf, u64, u64)> = plan.share_ids.iter().cloned()
+        .chain(shares.iter().skip(plan.shares.len()).filter_map(|(_, p)| plan::identity(p).map(|(d, i)| (p.clone(), d, i)))).collect();
     #[cfg(target_os = "macos")]
     let (tty, (cols, rows)) = (unsafe { libc::isatty(0) == 1 }, machine::terminal_size());
     #[cfg(not(target_os = "macos"))]
@@ -250,7 +264,7 @@ fn launch(x: &Ctx, paths: Paths) -> Result<i32, String> {
     let rc = RunConf {
         argv, env: guest_env(x.home, x.user, &x.profile.name), uid, gid, user: x.user.into(), home: s(x.home), cwd: s(x.cwd), time_ms: now_ms(), cols, rows,
         mounts: shares.iter().map(|(m, _)| m.clone()).collect(), home_layer: plan.home_layer, layers: strs(&plan.layers),
-        hidden, patterns: plan.patterns.clone(), pinned: strs(&plan.pinned), locked: strs(&plan.locked), masked: plan.masked.clone(), files, forwards: plan.forwards.clone(),
+        hidden, hidden_links: strs(&plan.hidden_links), locked_links: strs(&plan.locked_links), patterns: plan.patterns.clone(), pinned: strs(&plan.pinned), locked: strs(&plan.locked), masked: plan.masked.clone(), files, forwards: plan.forwards.clone(),
     };
     fs::write(conf.join("run.json"), serde_json::to_vec(&rc).unwrap()).map_err(|e| format!("can't write the run settings: {e}"))?;
 
@@ -266,7 +280,7 @@ fn launch(x: &Ctx, paths: Paths) -> Result<i32, String> {
     let mut login = if is_claude { claude::Login::start(x.dir, &x.profile.name, x.user, x.shared_login) } else { None };
     if is_claude && login.is_none() { eprintln!("patchguard: Claude Code's sign-in isn't in your keychain: it will ask you to sign in inside the VM."); }
     // A share swapped for a link since the plan (by another run, say) would give the VM another folder: checked again now.
-    if let Some(p) = moved_share(plan) {
+    if let Some(p) = moved_share(&ids) {
         if let Some(l) = login { l.finish(!live_runs(x.dir).contains(&x.profile.name)); }
         return Err(format!("{} changed while the run was starting: nothing runs.", p.display()));
     }

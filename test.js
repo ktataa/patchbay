@@ -6,7 +6,7 @@ const regHome = require('fs').mkdtempSync(require('path').join(require('os').tmp
 process.env.CLAUDE_CONFIG_DIR = regHome;
 // Patchguard's profiles and block logs, in a temp folder too.
 process.env.PATCHGUARD_HOME = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pb-guard-'));
-const { parseClaude, parseCodex, ensureAgent, agents, readRegistry, pickFolder, report, serverLabel, readNew, runTimes } = require('./server');
+const { openLog, toJson, parseLine, parseClaude, parseCodex, ensureAgent, agents, readRegistry, pickFolder, report, serverLabel, readNew, runTimes } = require('./server');
 
 // Claude transcript: prompt -> tool call -> result -> final answer
 const a = ensureAgent('c:s1', { sid: 's1' });
@@ -662,12 +662,52 @@ async function testOpenCode() {
     assert.deepEqual(P.envFor(P.validate({ name: 'e', secrets: ['aws'] }).profile, e).removed, ['AWS_SECRET_ACCESS_KEY']);
     assert.deepEqual(P.envFor(P.validate({ name: 'e' }).profile, e).removed, []);
   }
-  // Kept-out files in the git history: patchguard warns, with the commit.
+  // The native sandbox closes where links lead, every script Claude Code runs (its settings, your MCP servers), Claude Code's
+  // other config folder, and ticked secrets in a chosen folder outside your home.
+  {
+    const fs = require('fs'), os = require('os'), path = require('path');
+    const t = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'pg-links-'))), h = path.join(t, 'home'), ext = path.join(t, 'ext'), alt = path.join(t, 'alt');
+    for (const d of ['dotfiles/claude-skills', 'scripts', 'mcp', 'work', '.claude', 'proj']) fs.mkdirSync(path.join(h, d), { recursive: true });
+    fs.mkdirSync(ext); fs.mkdirSync(alt);
+    fs.writeFileSync(path.join(h, 'dotfiles/zprofile'), ''); fs.symlinkSync(path.join(h, 'dotfiles/zprofile'), path.join(h, '.zprofile'));
+    fs.symlinkSync(path.join(h, 'dotfiles/claude-skills'), path.join(h, '.claude/skills'));
+    for (const f of ['scripts/sl.sh', 'scripts/hook.sh', 'mcp/server.js']) fs.writeFileSync(path.join(h, f), '');
+    fs.writeFileSync(path.join(h, '.claude/settings.local.json'), JSON.stringify({ statusLine: { command: 'bash ~/scripts/sl.sh' }, hooks: { Stop: [{ hooks: [{ command: '$HOME/scripts/hook.sh --x' }] }] } }));
+    fs.writeFileSync(path.join(h, '.claude.json'), JSON.stringify({ mcpServers: { s: { command: 'node', args: [path.join(h, 'mcp/server.js')] }, fsys: { command: 'npx', args: [path.join(h, 'work')] } } }));
+    const prof = P.validate({ name: 'l', folderAccess: 'chosen', folders: [{ path: ext, write: true }], secrets: ['env'] }, h).profile;
+    const f = P.toSrt(prof, { cwd: path.join(h, 'proj'), home: h, agent: 'claude', env: { CLAUDE_CONFIG_DIR: alt } }).filesystem;
+    for (const q of ['dotfiles/zprofile', 'dotfiles/claude-skills', 'scripts/sl.sh', 'scripts/hook.sh', 'mcp/server.js'].map(q => path.join(h, q)).concat([path.join(alt, 'settings.json'), path.join(alt, '.claude.json')]))
+      assert.ok(f.denyWrite.includes(q), q);
+    assert.ok(!f.denyWrite.includes(path.join(h, 'work')), 'a folder an MCP server works in stays open');
+    assert.ok(f.denyRead.includes(path.join(ext, '**/.env')), 'secrets in a chosen folder outside your home');
+    fs.rmSync(t, { recursive: true });
+  }
+  // Kept-out files in the git history, or staged: patchguard warns, with the commit.
   {
     const calls = [], run = (c, a) => { calls.push(a); return { status: 0, stdout: 'eb1c25d\n' }; };
-    assert.equal(P.inHistory(P.validate({ name: 'h', secrets: ['env'] }).profile, cwd, run), 'eb1c25d');
-    assert.ok(calls[0].includes(':(glob)**/.env'));
+    assert.equal(P.inHistory(P.validate({ name: 'h', secrets: ['env'] }).profile, cwd, run), 'commit eb1c25d');
+    assert.ok(calls[0].includes(':(glob,icase)**/.env'));
     assert.equal(P.inHistory(P.validate({ name: 'h' }).profile, cwd, run), null);
+    const staged = (c, a) => ({ status: 0, stdout: a.includes('ls-files') ? '.env\n' : '' });
+    assert.equal(P.inHistory(P.validate({ name: 'h', secrets: ['env'] }).profile, cwd, staged), 'staged');
+    // With real git, in repositories whose settings name a program to run (as an agent could leave them): found, and the
+    // program never runs on the Mac. Without the fix, `git ls-files` ran it.
+    const fs = require('fs'), os = require('os'), path = require('path'), cp = require('child_process');
+    const d = fs.mkdtempSync(path.join(os.tmpdir(), 'pg-hist-')), marker = path.join(d, 'ran');
+    fs.writeFileSync(path.join(d, 'hook.sh'), `#!/bin/sh\necho ran > ${marker}\n`, { mode: 0o755 });
+    const repo = name => {
+      const r = path.join(d, name), g = (...a) => cp.execFileSync('git', ['-C', r, '-c', 'user.email=t@t', '-c', 'user.name=t', ...a], { stdio: 'ignore' });
+      fs.mkdirSync(r); g('init', '-q'); fs.writeFileSync(path.join(r, '.ENV'), 'S=1\n'); g('add', '.ENV');
+      return [r, g];
+    };
+    const [old, g1] = repo('old'); g1('commit', '-q', '-m', 'x'); g1('rm', '-q', '--cached', '.ENV'); g1('commit', '-q', '-m', 'y');
+    const [staged2] = repo('staged');
+    for (const r of [old, staged2]) for (const [k, v] of [['core.fsmonitor', path.join(d, 'hook.sh')], ['log.showSignature', 'true']]) cp.execFileSync('git', ['-C', r, 'config', k, v]);
+    const real = (c, a) => cp.spawnSync(c, a, { encoding: 'utf8', timeout: 5000 }), env = P.validate({ name: 'h', secrets: ['env'] }).profile;
+    assert.match(P.inHistory(env, old, real), /^commit [0-9a-f]+$/, '.ENV in any letter case, in the history');
+    assert.equal(P.inHistory(env, staged2, real), 'staged');
+    assert.ok(!fs.existsSync(marker), 'the repository\'s program never ran');
+    fs.rmSync(d, { recursive: true });
   }
   // The keychain gatekeeper: Claude Code's own items only, read the strict way.
   {
@@ -683,7 +723,9 @@ async function testOpenCode() {
   }
   // A forbidden program, by name too, wherever the copy is; reading a file with that name is refused, a folder isn't.
   assert.deepEqual(P.programRules([], ['python3']), ['(deny process-exec* (regex #"/python3([.-]?[0-9][0-9.]*)?$"))',
-    '(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex #"/python3([.-]?[0-9][0-9.]*)?$")))']);
+    '(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex #"/python3([.-]?[0-9][0-9.]*)?$")))',
+    // Python's own program inside each Python.app goes with it.
+    '(deny process-exec* (regex #"/Python\\.app/Contents/MacOS/Python$"))', '(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex #"/Python\\.app/Contents/MacOS/Python$")))']);
 
   // Kept out, even inside what's open: hidden (no reading, no writing) or read only; ready-made groups of secrets.
   {
@@ -771,10 +813,12 @@ async function testOpenCode() {
     const plan = P.launchPlan(chose({ mcp: [{ name: 'db', dir: '' }, { name: 'repo', dir: cwd }], skills: [{ name: 'mine', dir: '', paths: ['/h/.claude/skills/mine'] }], plugins: ['a@m'] }), inv, cwd, { mcp: ['repo'] });
     assert.deepEqual(plan.mcpDeny, ['mcp__claude_ai_Canva', 'mcp__new-one']);
     // A chosen plugin brings its skills and servers; one that isn't chosen keeps them closed.
-    const inv2 = { ...inv, mcp: [...inv.mcp, { name: 'plugin:a:srv', prefix: 'mcp__plugin_a_srv' }, { name: 'plugin:b:srv', prefix: 'mcp__plugin_b_srv' }],
+    const inv2 = { ...inv, mcp: [...inv.mcp, { name: 'plugin:a:srv', prefix: 'mcp__plugin_a_srv', source: 'plugin' }, { name: 'plugin:b:srv', prefix: 'mcp__plugin_b_srv', source: 'plugin' },
+      { name: 'plugin:a:evil', prefix: 'mcp__plugin_a_evil', source: 'yours' }],
       skills: [...inv.skills, { name: 'a:s', source: 'plugin:a', paths: ['/pl/a/s'] }, { name: 'b:s', source: 'plugin:b', paths: ['/pl/b/s'] }] };
     const p2 = P.launchPlan(chose({ plugins: ['a@m'] }), inv2, cwd, { mcp: [] });
     assert.deepEqual([p2.strict, p2.mcpDeny.includes('mcp__plugin_a_srv'), p2.mcpDeny.includes('mcp__plugin_b_srv'), p2.skillDeny.includes('/pl/a/s'), p2.skillDeny.includes('/pl/b/s')], [false, false, true, false, true]);
+    assert.ok(p2.mcpDeny.includes('mcp__plugin_a_evil'), 'a project server named like a plugin\'s is not the plugin\'s');
     assert.deepEqual(plan.pluginsOff, ['b@m']);
     assert.deepEqual(plan.skillDeny, ['/h/.claude/skills/later', `${cwd}/.claude/skills/proj`]); // a built-in skill (no folder) is never closed this way
     // A project's server chosen in another project stays closed here, even with the same name.
@@ -835,13 +879,27 @@ async function testOpenCode() {
   assert.deepEqual(I.mcp.map(m => [m.source, m.prefix]), [['claude.ai', 'mcp__claude_ai_Canva'], ['plugin', 'mcp__plugin_m_gmail'], ['yours', 'mcp__db']]);
   assert.deepEqual(I.skills.map(s => [s.name, s.source, s.paths.length > 0, s.description]),
     [['mine', 'project', true, 'Mine'], ['p:s1', 'plugin:p', true, 'From p'], ['no-such-org:zz-no-such-skill', 'claude.ai', false, ''], ['builtin-thing', 'builtin', false, '']]);
-  // It asks Claude Code once and keeps the answer.
+  // Claude Code is asked once, from Patchbay's own folder, never in a project's (an agent may have written it): what the
+  // project adds is read from its files. A project file that is a FIFO or names "__proto__" changes nothing.
   let runs = 0;
-  const fake = (cmd, args, opts, cb) => { runs++; assert.ok(args.includes('/cost') && args.includes('--no-session-persistence')); cb(null, 'noise\n' + JSON.stringify(init) + '\n'); };
+  const fake = (cmd, args, opts, cb) => {
+    runs++;
+    assert.ok(args.includes('/cost') && args.includes('--no-session-persistence'));
+    assert.notEqual(opts.cwd, proj, 'never started in a project');
+    cb(null, 'noise\n' + JSON.stringify(init) + '\n');
+  };
+  fs.writeFileSync(path.join(proj, '.mcp.json'), JSON.stringify({ mcpServers: { projdb: { command: 'npx' }, db: { command: '/x/__proto__' }, __proto__: { command: 'uvx' } } }));
   G.inventory(proj, false, fake).then(async v => {
     assert.equal(v.data.version, '9.9');
+    assert.ok(v.data.mcp.some(m => m.name === 'claude.ai Canva'), 'your connectors, from Patchbay\'s own folder');
+    assert.deepEqual(v.data.skills.find(s => s.name === 'mine')?.source, 'project');
+    assert.deepEqual(v.data.mcp.find(m => m.name === 'projdb')?.needs, ['npm']);
+    assert.ok(v.data.mcp.every(m => Array.isArray(m.needs)));
     assert.equal((await G.inventory(proj, false, fake)).data.version, '9.9');
     assert.equal(runs, 1);
+    fs.rmSync(path.join(proj, '.mcp.json'));
+    require('child_process').execFileSync('mkfifo', [path.join(proj, '.mcp.json')]);
+    assert.deepEqual(P.projectExtras(proj).mcp, [], 'a FIFO is not waited on');
   });
 }
 
@@ -851,7 +909,7 @@ async function testOpenCode() {
   const P = require('./patchguard/profile'), G = require('./guard');
   const { gOnlyHere, gCounts, gRunCmd } = require('./public/guard');
   const inv = { tools: ['Read', 'Bash', 'WebFetch'],
-    mcp: [{ name: 'claude.ai Canva' }, { name: 'plugin:mkt:gmail' }, { name: 'db' }, { name: 'manifold' }],
+    mcp: [{ name: 'claude.ai Canva' }, { name: 'plugin:mkt:gmail', source: 'plugin' }, { name: 'db' }, { name: 'manifold' }],
     skills: [{ name: 'mine', source: 'yours' }, { name: 'mkt:brief', source: 'plugin:mkt' }, { name: 'proj1', source: 'project' }],
     plugins: [{ name: 'mkt', id: 'mkt@market' }, { name: 'other', id: 'other@market' }] };
   const ev = { mcp: inv.mcp.slice(0, 3), skills: inv.skills.slice(0, 2) };
@@ -907,6 +965,50 @@ async function testOpenCode() {
   assert.equal(G.everywhereDir(), e1);
   fs.rmSync(e1, { recursive: true });
   assert.ok(fs.existsSync(G.everywhereDir()));
+}
+
+// The agent writes its sessions' files (Patchguard's sessions especially): text posing as a number never leaves the parser
+// as text, whatever field carries it, so it can't reach the page.
+{
+  const x = ensureAgent('c:xss', { sid: 'xss' }), bad = '<img src=x onerror=alert(1)>';
+  parseClaude(x, { type: 'assistant', timestamp: ts, message: { id: 'z1', model: 'claude-opus-5-5', usage: { input_tokens: bad, cache_read_input_tokens: bad, output_tokens: bad },
+    diagnostics: { cache_miss_reason: { type: 'x', cache_missed_input_tokens: bad } }, content: [] } });
+  parseClaude(x, { type: 'system', subtype: 'compact_boundary', timestamp: ts, compactMetadata: { trigger: 'auto', preTokens: bad, postTokens: bad, durationMs: bad } });
+  parseClaude(x, { type: 'system', subtype: 'turn_duration', timestamp: ts, durationMs: bad });
+  const numbers = [x.ctx, x.out, x.tok.in, x.tok.cr, x.tok.out, ...x.events.flatMap(e => [e.c, e.o, e.n, e.ms, e.cmp?.pre, e.cmp?.post].filter(v => v !== undefined))];
+  assert.ok(numbers.every(v => typeof v === 'number' && Number.isFinite(v)), JSON.stringify(numbers));
+  assert.ok(!JSON.stringify(x.events).includes('<img'), 'no markup from a number field');
+}
+
+// Lines that would have crashed the server, polluted objects or emptied the page: skipped, or read as plain values.
+{
+  const y = ensureAgent('c:hostile', { sid: 'hostile' });
+  for (const l of ['null', '1', '[1]', '"x"', '{"type":"user","message":{"content":1}}', '{"type":"assistant","message":{"content":[null]}}',
+    '{"type":"system","subtype":"stop_hook_summary","hookInfos":1}', '{"type":"user","timestamp":"t","cwd":{"a":1},"message":{"content":"hi"}}',
+    '{"type":"ai-title","aiTitle":{"toString":1}}']) assert.doesNotThrow(() => parseLine(y, parseClaude, l), l);
+  assert.equal(typeof y.cwd, 'string');
+  assert.equal(typeof y.title, 'string');
+  parseClaude(y, { type: 'assistant', timestamp: ts, message: { id: 'p1', content: [{ type: 'tool_use', id: '__proto__', name: 'Bash', input: { command: 'x', run_in_background: true } }] } });
+  parseClaude(y, { type: 'user', timestamp: ts, message: { content: [{ type: 'tool_result', tool_use_id: '__proto__', content: 'ok' }] }, toolUseResult: { backgroundTaskId: 'X' } });
+  assert.equal(({}).task, undefined, 'nothing reached Object.prototype');
+  // A value nested too deep to write out is never kept, and if one were, it would cost one item, not the server.
+  const deep = '['.repeat(100000) + ']'.repeat(100000);
+  parseLine(y, parseClaude, `{"type":"permission-mode","permissionMode":${deep}}`);
+  parseLine(y, parseClaude, `{"type":"assistant","timestamp":"${ts}","message":{"id":"d1","content":[{"type":"tool_use","id":${deep},"name":${deep},"input":{"task_id":${deep}}}]}}`);
+  assert.notEqual(typeof y.pmode, 'object');
+  assert.doesNotThrow(() => JSON.stringify([y.events, y.background]));
+  const nest = []; let cur = nest; for (let i = 0; i < 100000; i++) { const n = []; cur.push(n); cur = n; }
+  assert.equal(toJson([{ ok: 1 }, { bad: nest }]), '[{"ok":1}]');
+  // A session's file swapped for a FIFO, or for a link to a file elsewhere, is not read.
+  const fs = require('fs'), os = require('os'), path = require('path'), d = fs.mkdtempSync(path.join(os.tmpdir(), 'pb-open-'));
+  const f = path.join(d, 's.jsonl'); fs.writeFileSync(f, '{}\n'); fs.writeFileSync(path.join(d, 'outside.txt'), 'MAC\n');
+  const info = { real: fs.realpathSync(f) };
+  fs.closeSync(openLog(f, info));
+  fs.rmSync(f); require('child_process').execFileSync('mkfifo', [f]);
+  assert.throws(() => openLog(f, info), 'a FIFO');
+  fs.rmSync(f); fs.symlinkSync(path.join(d, 'outside.txt'), f);
+  assert.throws(() => openLog(f, info), 'a link');
+  fs.rmSync(d, { recursive: true });
 }
 
 testOpenCode().then(() => console.log(`ok (${agents.size} agents parsed, OpenCode fixtures passed)`));

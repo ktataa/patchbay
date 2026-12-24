@@ -356,19 +356,21 @@ function gChosen(kind, c, E) {
 }
 // What a plugin brings, and what an MCP server needs that the profile doesn't open yet.
 const ownerOf = n => (/^plugin:([^:]+)/.exec(n || '') || [])[1];
+// A server is a plugin's only when Claude Code says so: a project's .mcp.json can name one "plugin:…" too.
+const mcpOwner = m => m.source === 'plugin' ? ownerOf(m.name) : undefined;
 function brings(p, E) {
-  const sk = E.skills.filter(k => ownerOf(k.source) === p.name).length, mc = E.mcp.filter(m => ownerOf(m.name) === p.name).length;
+  const sk = E.skills.filter(k => ownerOf(k.source) === p.name).length, mc = E.mcp.filter(m => mcpOwner(m) === p.name).length;
   return [sk && plural(sk, 'skill'), mc && plural(mc, 'MCP server')].filter(Boolean).join(', ') || p.id.split('@')[1] || '';
 }
 function missingNeeds(m, E, d) {
   const x = [E, ...[...S.g.invs.values()].map(v => v.data)].filter(Boolean).flatMap(l => l.mcp).find(y => y.name === m.name);
-  const miss = (x?.needs || []).filter(id => !d.cli.includes(id));
+  const miss = (Array.isArray(x?.needs) ? x.needs : []).filter(id => !d.cli.includes(id));
   return miss.length ? `Runs with ${esc(x.runs)}: it needs ${miss.map(id => `<b>${esc((recipeOf(id)?.name || id).split(/ and |, /)[0])}</b>`).join(' and ')}, under The computer. <button class="ghost g-inline" data-act="g-need" data-ids="${esc(miss.join(','))}">Add ${miss.length > 1 ? 'them' : 'it'}</button>` : '';
 }
 // Everything you could add of one kind: what Claude Code has everywhere, then what each project you looked at adds of its own.
 // A plugin's skills and servers aren't here: they come with their plugin.
 function gCandidates(kind, E) {
-  const own = x => kind === 'skills' ? ownerOf(x.source) : kind === 'mcp' ? ownerOf(x.name) : null;
+  const own = x => kind === 'skills' ? ownerOf(x.source) : kind === 'mcp' ? mcpOwner(x) : null;
   const groups = [['Everywhere', (kind === 'skills' ? E.skills.filter(x => x.source !== 'builtin') : E[kind]).filter(x => !own(x)).map(x => ({ ...x, dir: '' }))]];
   if (kind !== 'plugins') for (const dir of S.g.added) { const I = S.g.invs.get(dir)?.data; groups.push([`Only in ${base(dir)}`, I ? gOnlyHere(E, I)[kind].map(x => ({ ...x, dir })) : null]); }
   return groups;
@@ -403,7 +405,7 @@ function gCounts(c, inv, ev, dir) {
   const only = ev ? gOnlyHere(ev, inv) : { mcp: [], skills: [] }, ownMcp = new Set(only.mcp.map(m => m.name));
   const all = c.extras === 'all', pluginOn = name => all || inv.plugins.some(p => p.name === name && c.plugins.includes(p.id));
   const owner = n => (/^plugin:([^:]+)/.exec(n) || [])[1];
-  const mcp = inv.mcp.filter(s => owner(s.name) ? pluginOn(owner(s.name)) : all || c.mcp.some(m => m.name === s.name && (ownMcp.has(s.name) ? m.dir === dir : m.dir === ''))).length;
+  const mcp = inv.mcp.filter(s => mcpOwner(s) ? pluginOn(mcpOwner(s)) : all || c.mcp.some(m => m.name === s.name && (ownMcp.has(s.name) ? m.dir === dir : m.dir === ''))).length;
   const skills = !c.builtinSkills ? 0 : inv.skills.filter(k => k.source === 'builtin' || (owner(k.source) ? pluginOn(owner(k.source)) : all || c.skills.some(x => x.paths.some(q => k.paths?.includes(q))))).length;
   return { tools: [inv.tools.filter(t => !c.toolsOff.includes(t)).length, inv.tools.length], mcp: [mcp, inv.mcp.length], skills: [skills, inv.skills.length],
     plugins: [inv.plugins.filter(p => pluginOn(p.name)).length, inv.plugins.length] };
@@ -570,7 +572,7 @@ function guardInfo() {
   if (sugs.size && known.has(target)) body += `<h3>To open what was refused</h3><p class="help">Each one goes into ${esc(target)} as a change you review in Patchguard, then save.</p>
     <div class="g-sugs">${[...sugs].map(([k, n]) => `<button class="g-sug" data-act="g-suggest" data-sug="${esc(k)}" data-profile="${esc(target)}">${esc(sugText(JSON.parse(k)))}${n > 1 ? `<span class="g-dim">${n} refusals</span>` : ''}</button>`).join('')}</div>`;
   else if (sugs.size && S.g.data) body += `<p class="help">The profile ${esc(target)} is no longer saved, so Patchbay can't offer to change it.</p>`;
-  if (B.groups.length) body += `<h3>Refused</h3><ul class="g-blocks">${B.groups.map(b => `<li><span class="g-k" data-kind="${b.kind}">${KIND[b.kind] || esc(b.kind)}</span><span class="g-bt"><code>${esc(b.target)}</code><span class="g-dim">${b.count > 1 ? `${b.count} times` : 'once'}${b.procs.length ? `, by ${esc(b.procs.join(', '))}` : ''}, ${clock(b.first)}</span></span></li>`).join('')}</ul>`;
+  if (B.groups.length) body += `<h3>Refused</h3><ul class="g-blocks">${B.groups.map(b => `<li><span class="g-k" data-kind="${esc(b.kind)}">${KIND[b.kind] || esc(b.kind)}</span><span class="g-bt"><code>${esc(b.target)}</code><span class="g-dim">${b.count > 1 ? `${b.count} times` : 'once'}${b.procs.length ? `, by ${esc(b.procs.join(', '))}` : ''}, ${clock(b.first)}</span></span></li>`).join('')}</ul>`;
   if (B.hidden) body += `<p class="help">${plural(B.hidden, 'more block')} came from Claude Code's own housekeeping (plugin caches, settings it refreshes) and from the system. They are kept out on purpose.</p>`;
   return { title: `Patchguard: ${profiles}`, body };
 }

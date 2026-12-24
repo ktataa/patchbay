@@ -6,7 +6,10 @@ const $ = (s, r = document) => r.querySelector(s);
 const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 const clamp = (v, a, b) => Math.min(b, Math.max(a, v));
 const base = p => String(p || '').split(/[\\/]/).filter(Boolean).pop() || String(p || '');
-const kfmt = n => !n ? '0' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n);
+// A number from a session, or 0: the agent writes its sessions' files, and text posing as a number never reaches the page.
+const n0 = v => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+const nfmt = v => n0(v).toLocaleString('en');
+const kfmt = v => { const n = n0(v); return !n ? '0' : n >= 1e6 ? (n / 1e6).toFixed(1) + 'M' : n >= 1e3 ? Math.round(n / 1e3) + 'k' : String(n); };
 const clock = t => t ? new Date(t).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', hour12: false }) : '';
 const ago = t => { if (!t) return ''; const s = (Date.now() - t) / 1000; return s < 45 ? 'just now' : s < 3600 ? `${Math.round(s / 60)} min ago` : s < 86400 ? `${Math.round(s / 3600)} h ago` : `${Math.round(s / 86400)} d ago`; };
 const agoShort = t => { if (!t) return ''; const s = (Date.now() - t) / 1000; return s < 60 ? 'now' : s < 3600 ? `${Math.round(s / 60)}m` : s < 86400 ? `${Math.round(s / 3600)}h` : `${Math.round(s / 86400)}d`; };
@@ -16,7 +19,7 @@ const shortModel = m => { const x = /claude-(\w+)-(\d+)-(\d+)/.exec(m || ''); re
 const plural = (n, w) => `${n} ${w}${n === 1 ? '' : 's'}`;
 const med = xs => { if (!xs.length) return 0; const s = [...xs].sort((a, b) => a - b); return s[s.length >> 1]; };
 const lat = ms => ms < 1000 ? `${Math.round(ms)} ms` : ms < 60e3 ? `${(ms / 1000).toFixed(1)} s` : dur(ms);
-const money = n => `$${n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString('en')}`;
+const money = v => { const n = n0(v); return `$${n < 10 ? n.toFixed(2) : Math.round(n).toLocaleString('en')}`; };
 const pct = (a, b) => b ? `${Math.round(100 * a / b)}%` : '';
 const skillKey = s => String(s || '').split(':').pop();
 // claude.ai connectors are named by an id: their tool's prefix (ZohoMail_send...) says what they are.
@@ -104,7 +107,7 @@ function vitals(a) {
   // Claude Code records the cost when its process exits: shown only when no response came after that record.
   const usd = c && !c.responsesSince ? c.usd : null;
   const tip = [c ? (c.responsesSince ? `Claude Code recorded ${money(c.usd)} when it last closed; ${plural(c.responsesSince, 'response')} since are not counted yet.` : `Cost recorded by Claude Code: ${money(c.usd)}.`) : 'Cost: Claude Code records it when the session closes.',
-    a.ctx ? `Context of the last response: ${a.ctx.toLocaleString('en')} tokens.` : '', 'Opens its cost, tokens, time, approvals, skills, MCP servers and hooks (R).'].filter(Boolean).join('\n');
+    a.ctx ? `Context of the last response: ${nfmt(a.ctx)} tokens.` : '', 'Opens its cost, tokens, time, approvals, skills, MCP servers and hooks (R).'].filter(Boolean).join('\n');
   const parts = [usd != null ? money(usd) : '', a.ctx ? `${kfmt(a.ctx)} context` : ''].filter(Boolean);
   if (S.run != null) return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="This run's tokens, time, approvals, skills, MCP servers and hooks (R)."><b>Run report</b></button>`;
   return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="${esc(tip)}"><b>Session report</b>${parts.map(p => `<span>${esc(p)}</span>`).join('')}</button>`;
@@ -503,7 +506,7 @@ function renderLanes() {
     else if (e.k === 'tool' && (e.n === 'AskUserQuestion' || e.n === 'ExitPlanMode')) add(e.t, 'you', e.n === 'ExitPlanMode' ? 'Asked you to approve a plan' : 'Asked you a question');
     else if (e.retry) add(e.t, 'retry', noticeText(e));
     else if (e.k === 'hook' && (e.ms >= 1000 || e.ok === false)) add(e.t, 'hook', `Hook ${e.s} ${e.ok === false ? 'failed' : `took ${lat(e.ms)}`}`);
-    else if (e.k === 'miss') add(e.t, 'miss', `Cache miss reported (${(e.why || 'reason not recorded').replace(/_/g, ' ')}): ${e.n.toLocaleString('en')} tokens were not in the cache`);
+    else if (e.k === 'miss') add(e.t, 'miss', `Cache miss reported (${(e.why || 'reason not recorded').replace(/_/g, ' ')}): ${nfmt(e.n)} tokens were not in the cache`);
     else if (e.k === 'skill') add(e.t, 'skill', `Loaded the ${e.s} skill`);
     else if (e.k === 'pr') add(e.t, 'pr', e.s);
     else if (e.k === 'uedit') add(e.t, 'file', noticeText(e));
@@ -533,11 +536,13 @@ async function copyRun(i) {
   const times = [T.toolCalls >= 1000 && `tool calls open ${dur(T.toolCalls)}`, T.helpers >= 1000 && `helpers at work ${dur(T.helpers)}`, T.answers >= 1000 && `waiting for your answer ${dur(T.answers)}`, T.hooks >= 1000 && `hooks ${lat(T.hooks)}`].filter(Boolean);
   const cmp = R.context.compactions.length, blocked = R.decisions.blocked.length;
   const events = [cmp && n(cmp, 'compaction', 'compactions'), blocked && `${blocked} blocked or refused`, R.retries && n(R.retries, 'network retry', 'network retries')].filter(Boolean);
-  const md = [`**${title(a)}**: run of ${day(R.t0)} at ${clock(R.t0)}, ${dur(R.t1 - R.t0)}`, `> ${cut(R.prompt, 200)}`, '',
+  // What a session says goes on one line each: its text can't add lines of its own to what you paste.
+  const line = t => String(t || '').replace(/\s+/g, ' ').trim();
+  const md = [`**${line(title(a))}**: run of ${day(R.t0)} at ${clock(R.t0)}, ${dur(R.t1 - R.t0)}`, `> ${line(cut(R.prompt, 200))}`, '',
     ...(times.length ? [`- Time: ${times.join(', ')}`] : []),
     `- Work: ${n(R.actions, 'action', 'actions')}, ${n(R.helpers, 'helper', 'helpers')}`,
-    `- Tokens: ${R.tokens.in.toLocaleString('en')} in, ${R.tokens.out.toLocaleString('en')} out`,
-    ...(events.length ? [`- Events: ${events.join(', ')}`] : []), ...R.results.prs.map(p => `- Pull request: ${p.url}`)].join('\n');
+    `- Tokens: ${nfmt(R.tokens.in)} in, ${nfmt(R.tokens.out)} out`,
+    ...(events.length ? [`- Events: ${events.join(', ')}`] : []), ...R.results.prs.map(p => `- Pull request: ${line(p.url)}`)].join('\n');
   try { await navigator.clipboard.writeText(md); toast('Copied the run summary as Markdown.'); } catch { toast('Your browser did not allow copying.'); }
 }
 $('#rpScrub').addEventListener('input', e => { const R = S.replay; if (!R) return; R.playing = false; R.t = R.t0 + (+e.target.value / 1000) * (R.t1 - R.t0); renderPlayer(); invalidate('canvas', 'panel'); });
@@ -1148,14 +1153,14 @@ function reportInfo() {
   if (!scoped && R.historyCut) return { title: name, body: `${intro}<p class="help">This session is longer than the 40 MB Patchbay reads, so its totals would be incomplete and are not shown. Its runs below are complete: replay one for its report.</p>${fold('runs', 'Runs', plural(R.runs.length, 'run'), runsTable(R))}${exp}` };
   const c = scoped ? null : R.cost, cx = R.context, st = R.startup || {}, T = R.time, x = R.extensions, d = R.decisions;
   const tk = scoped ? null : R.tokens, why = Object.entries(R.cache.reasons).map(([k, n]) => `${k.replace(/_/g, ' ')} (${n})`).join(', ');
-  const tokLine = tk ? `${(tk.input + tk.cacheRead + tk.cacheWrite).toLocaleString('en')} in (${tk.cacheRead.toLocaleString('en')} read from the cache, ${tk.cacheWrite.toLocaleString('en')} written to it), ${tk.output.toLocaleString('en')} out`
-    : `${R.tokens.in.toLocaleString('en')} in, ${R.tokens.out.toLocaleString('en')} out`;
+  const tokLine = tk ? `${nfmt(n0(tk.input) + n0(tk.cacheRead) + n0(tk.cacheWrite))} in (${nfmt(tk.cacheRead)} read from the cache, ${nfmt(tk.cacheWrite)} written to it), ${nfmt(tk.output)} out`
+    : `${nfmt(R.tokens.in)} in, ${nfmt(R.tokens.out)} out`;
   const cost = `<dl>${scoped ? '' : `<dt>Recorded</dt><dd>${c ? `${money(c.usd)} by Claude Code when it last closed${c.recordedAt ? `, at ${clock(c.recordedAt)} on ${day(c.recordedAt)}` : ''}${c.responsesSince ? `. The ${plural(c.responsesSince, 'response')} since are not in it` : ''}` : 'Nothing yet: Claude Code records the cost when the session closes'}</dd>
     ${c && Object.keys(c.byModel).length > 1 ? `<dt>By model</dt><dd>${Object.entries(c.byModel).map(([m, v]) => `${esc(shortModel(m))} ${money(v)}`).join(', ')}</dd>` : ''}
     `}<dt>${scoped ? 'Lead and helpers' : 'Tokens'}</dt><dd>${tokLine}. Responses of the agents only: the checks of auto mode and the compactions are not in transcripts.</dd>
-    ${R.cache.misses ? `<dt>Cache misses</dt><dd>${R.cache.misses} reported, ${R.cache.tokensMissed.toLocaleString('en')} tokens not found in the cache: ${esc(why)}</dd>` : ''}</dl>`;
-  const context = `<dl>${cx.first ? `<dt>First response</dt><dd>${cx.first.toLocaleString('en')} tokens</dd>` : ''}<dt>Largest</dt><dd>${cx.largest.toLocaleString('en')} tokens</dd>
-    <dt>Compactions</dt><dd>${cx.compactions.length ? cx.compactions.map(k => `${clock(k.t)}: ${k.pre.toLocaleString('en')} → ${k.post.toLocaleString('en')} tokens${k.trig === 'auto' ? ', automatic' : k.trig ? ', on request' : ''}`).join('<br>') : 'None'}</dd></dl>`;
+    ${R.cache.misses ? `<dt>Cache misses</dt><dd>${R.cache.misses} reported, ${nfmt(R.cache.tokensMissed)} tokens not found in the cache: ${esc(why)}</dd>` : ''}</dl>`;
+  const context = `<dl>${cx.first ? `<dt>First response</dt><dd>${nfmt(cx.first)} tokens</dd>` : ''}<dt>Largest</dt><dd>${nfmt(cx.largest)} tokens</dd>
+    <dt>Compactions</dt><dd>${cx.compactions.length ? cx.compactions.map(k => `${clock(k.t)}: ${nfmt(k.pre)} → ${nfmt(k.post)} tokens${k.trig === 'auto' ? ', automatic' : k.trig ? ', on request' : ''}`).join('<br>') : 'None'}</dd></dl>`;
   const tools = st.tools ? Object.entries(st.tools) : [], builtIn = st.tools?.['built-in'] || 0, mcpTools = tools.filter(([k]) => k !== 'built-in');
   const startRows = scoped ? [] : [st.skills != null && ['Skills listed', st.skills], tools.length && ['Tools defined', `${builtIn} built in${mcpTools.length ? `, ${mcpTools.reduce((n, [, v]) => n + v, 0)} from ${plural(mcpTools.length, 'MCP server')}` : ''}`],
     st.deferredTools != null && ['More tools, loaded on demand', st.deferredTools], st.mcpServers.length && ['MCP servers with instructions', st.mcpServers.length], st.memoryFiles.length && ['Memory files', st.memoryFiles.map(base).join(', ')]].filter(Boolean);

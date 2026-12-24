@@ -25,6 +25,46 @@ const blank = name => ({
   claude: { extras: 'all', mcp: [], skills: [], plugins: [], builtinSkills: true, toolsOff: [], hooks: false },
 });
 
+// What Claude Code runs, named by its path in its settings (its status line, its hooks) and in ~/.claude.json (your MCP
+// servers): a script changed there would run at your next claude outside the sandbox. Files only (a folder named there is
+// one an MCP server works in, not a program).
+function settingsScripts(home, dirs, files) {
+  const json = f => { try { return JSON.parse(fs.readFileSync(f, 'utf8')); } catch { return {}; } };
+  const cmds = [];
+  for (const s of dirs.flatMap(d => ['settings.json', 'settings.local.json'].map(f => json(path.join(d, f)))))
+    cmds.push(s?.statusLine?.command, ...Object.values(s?.hooks || {}).flat().flatMap(h => (h?.hooks || []).map(x => x?.command)));
+  for (const cfg of files.map(json))
+    for (const servers of [cfg.mcpServers, ...Object.values(cfg.projects || {}).map(p => p?.mcpServers)])
+      for (const m of Object.values(servers || {})) cmds.push(m?.command, ...(Array.isArray(m?.args) ? m.args : []));
+  const words = cmds.filter(c => typeof c === 'string').flatMap(c => c.split(/\s+/))
+    .map(w => w.replace(/^["']|["']$/g, '').replace(/^(~|\$HOME|\$\{HOME\})(?=\/)/, home));
+  return [...new Set(words.filter(w => { try { return w.startsWith(home + path.sep) && fs.statSync(w).isFile(); } catch { return false; } }))];
+}
+// Claude Code's own folder and file: yours, and the ones CLAUDE_CONFIG_DIR names (the agent gets that variable too).
+function claudeConfig(home, env = process.env) {
+  const alt = env.CLAUDE_CONFIG_DIR ? path.resolve(env.CLAUDE_CONFIG_DIR) : null;
+  return { dirs: [path.join(home, '.claude'), ...(alt ? [alt] : [])], files: [path.join(home, '.claude.json'), ...(alt ? [path.join(alt, '.claude.json')] : [])] };
+}
+// Where a path really is: a link followed, or, for one not made yet, the deepest folder above it that exists. macOS's sandbox
+// checks that real place, so a rule on a link (dotfiles kept elsewhere) must be on its target too.
+function resolved(q) {
+  if (q.includes('*')) return null;
+  for (let base = q, rest = []; ; rest.unshift(path.basename(base)), base = path.dirname(base)) {
+    try { return path.join(fs.realpathSync(base), ...rest); } catch {}
+    if (base === path.dirname(base)) return null;
+  }
+}
+// Where the programs of your PATH's folders in your home lead (a tool nvm installed is a link into its package).
+function pathTargets(dirs, home) {
+  const out = [];
+  for (const d of dirs) {
+    let names = [];
+    try { names = fs.readdirSync(d); } catch {}
+    for (const n of names) { try { const f = path.join(d, n); if (fs.lstatSync(f).isSymbolicLink()) { const t = fs.realpathSync(f); if (t.startsWith(home + path.sep)) out.push(t); } } catch {} }
+  }
+  return out;
+}
+
 // Ready-made groups of secrets to keep out. "**/" covers every folder below your home, and below the project.
 const SECRETS = {
   env: { name: '.env files', paths: ['**/.env', '**/.env.*'], git: true },
@@ -118,12 +158,15 @@ function toSrt(p, ctx) {
   // For writes, the deny list wins over the allow list, so these hold even inside an allowed folder.
   // Claude Code keeps its sessions in ~/.claude, so the folder itself stays writable where needed, but never what runs code or sets rules.
   // Nothing of the project's own: git (its settings and hooks) and the project's files stay the agent's to work with.
-  const denyWrite = new Set([DIR, path.join(home, '.claude.json'),
-    ...['settings.json', 'settings.local.json', 'plugins', 'skills', 'agents', 'commands', 'hooks', 'output-styles', 'CLAUDE.md'].map(f => path.join(home, '.claude', f)),
+  const cc = claudeConfig(home, ctx.env);
+  const denyWrite = new Set([DIR, ...cc.files,
+    ...cc.dirs.flatMap(d => ['settings.json', 'settings.local.json', 'keybindings.json', 'plugins', 'skills', 'agents', 'commands', 'hooks', 'output-styles', 'rules', 'CLAUDE.md'].map(f => path.join(d, f))),
+    ...settingsScripts(home, cc.dirs, cc.files),
     // What runs on its own later, outside the sandbox: shell startup files, login items, the programs on your PATH.
     ...['.bashrc', '.bash_profile', '.bash_login', '.profile', '.zshrc', '.zprofile', '.zshenv', '.zlogin', '.zlogout', '.config/fish',
       '.ssh', '.gnupg', 'Library/LaunchAgents', '.config/autostart', '.config/systemd', '.local/bin', '.local/share/claude'].map(f => path.join(home, f)),
-    ...(ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep))]);
+    ...(ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)),
+    ...pathTargets((ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)), home)]);
   if (all || p.project === 'write') write.add(ctx.cwd);
   // Its own temp folder, sockets included (Claude Code talks to itself through one there).
   if (ctx.tmp) { read.add(ctx.tmp); write.add(ctx.tmp); sockets.add(ctx.tmp); }
@@ -182,10 +225,12 @@ function toSrt(p, ctx) {
   (ctx.execDeny || []).forEach(q => denyRead.add(q));
   // Kept out: hidden (no reading, no writing) or read only, even inside an open folder. A pattern starting with **/ covers
   // your home, and the project when it lives elsewhere.
-  const outPaths = q => q.startsWith('**/') ? [path.join(home, q), ...(ctx.cwd.startsWith(home + path.sep) ? [] : [path.join(ctx.cwd, q)])] : [x(q)];
+  const elsewhere = [ctx.cwd, ...(p.folderAccess === 'chosen' ? p.folders.map(f => x(f.path)) : [])].filter(f => !under(f, home));
+  const outPaths = q => q.startsWith('**/') ? [path.join(home, q), ...elsewhere.map(f => path.join(f, q))] : [x(q)];
   const hidden = [...p.keepOut.filter(k => k.mode === 'hide').flatMap(k => outPaths(k.path)), ...p.secrets.flatMap(id => SECRETS[id].paths.flatMap(outPaths))];
   hidden.forEach(q => { denyRead.add(q); denyWrite.add(q); });
   p.keepOut.filter(k => k.mode === 'read').flatMap(k => outPaths(k.path)).forEach(q => denyWrite.add(q));
+  for (const q of [...denyWrite]) { const r = resolved(q); if (r && r !== q) denyWrite.add(r); }
   // A folder opened for reading (by a tool you ticked) inside something hidden would win over it: what you keep out wins.
   for (const q of [...read]) if (hidden.some(h => !h.includes('*') && under(q, h))) read.delete(q);
   // ~/Library exists on macOS only: elsewhere, such entries would name folders that aren't there.
@@ -252,13 +297,23 @@ function envFor(p, env) {
   return { env: Object.fromEntries(Object.entries(env).filter(([k]) => !removed.includes(k))), removed };
 }
 
-// The kept-out files this project's git history holds anyway: kept out on disk, they stay readable in .git.
+// The kept-out files this project's git history (or its index: staged) holds anyway: kept out on disk, they stay readable
+// through git. The commit that has one, or "staged".
 function inHistory(p, cwd, run) {
-  const specs = [...p.secrets.filter(id => SECRETS[id].git).flatMap(id => SECRETS[id].paths.map(q => `:(glob)${q}`)),
-    ...p.keepOut.map(k => expand(k.path)).filter(q => q.startsWith(cwd + path.sep)).map(q => `:(literal)${path.relative(cwd, q)}`)];
+  // In any letter case, as the guard compares names (.ENV is a .env).
+  const specs = [...p.secrets.filter(id => SECRETS[id].git).flatMap(id => SECRETS[id].paths.map(q => `:(glob,icase)${q}`)),
+    ...p.keepOut.map(k => expand(k.path)).filter(q => q.startsWith(cwd + path.sep)).map(q => `:(literal,icase)${path.relative(cwd, q)}`)];
   if (!specs.length) return null;
-  const r = run('git', ['-C', cwd, 'log', '--all', '-1', '--format=%h', '--', ...specs]);
-  return r.status === 0 && r.stdout.trim() ? r.stdout.trim() : null;
+  // Every branch, tag and stash, and what the reflog still holds (a commit reset away stays readable for months).
+  // git runs here on the Mac, in a repository an agent may have set up: its settings that start a program (a file monitor, a
+  // signature checker, a fetch of missing objects through a command of its choice) are turned off.
+  const git = ['-c', 'core.fsmonitor=false', '-c', 'log.showSignature=false', '-c', 'protocol.allow=never', '--no-pager', '-C', cwd];
+  const r = run('git', [...git, 'log', '--all', '--reflog', '-1', '--format=%h', '--', ...specs]);
+  // Too slow to answer (a big repository): said, rather than taken for "nothing there".
+  if (r.status === null && r.error) return 'not checked: git took too long';
+  if (r.status === 0 && r.stdout.trim()) return `commit ${r.stdout.trim()}`;
+  const staged = run('git', [...git, 'ls-files', '--cached', '--', ...specs]);
+  return staged.status === 0 && staged.stdout.trim() ? 'staged' : null;
 }
 
 // The keychain, with "only the ones I choose" for tools: /usr/bin/security can't run inside, and a stand-in asks patchguard,
@@ -314,9 +369,12 @@ function addRules(wrapped, rules) {
 // is, so another version or a renamed copy doesn't run either. Such a file can't be read, so it can't be copied elsewhere.
 const lit = q => '"' + q.replace(/[\\"]/g, c => '\\' + c) + '"';
 const byName = n => `#"/${n.replace(/[.+]/g, '\\$&')}([.-]?[0-9][0-9.]*)?$"`;
+// Python's real program is named Python, inside a Python.app of each Python installed: forbidden with python.
+const PYTHON_APP = '#"/Python\\.app/Contents/MacOS/Python$"';
 const programRules = (paths, names = []) => [...paths.filter(q => !q.includes("'")).map(q => `(deny process-exec* (literal ${lit(q)}))`),
   ...names.filter(n => /^[A-Za-z0-9][A-Za-z0-9._+-]*$/.test(n)).flatMap(n => [`(deny process-exec* (regex ${byName(n)}))`,
-    `(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex ${byName(n)})))`])];
+    `(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex ${byName(n)})))`]),
+  ...(names.some(n => /^python/.test(n)) ? [`(deny process-exec* (regex ${PYTHON_APP}))`, `(deny file-read-data (require-all (vnode-type REGULAR-FILE) (regex ${PYTHON_APP})))`] : [])];
 // This computer: a server may start on a chosen port (reaching it is allowLocalPorts); Patchbay's ports stay closed whatever
 // the profile says, so an agent can't use Patchbay to loosen its own profile.
 const localRules = (p, closed) => [...(p.localAccess === 'chosen' ? p.localPorts.flatMap(n => [`(allow network-bind (local ip "*:${n}"))`, `(allow network-inbound (local ip "*:${n}"))`]) : []),
@@ -333,8 +391,16 @@ const sandboxNote = name => `You are running inside the Patchguard sandbox profi
 // What Claude Code has in a folder, as it reports at start: its built-in tools, MCP servers, skills (with where each lives)
 // and plugins. Patchbay shows it to choose from; patchguard reads it at launch to close what wasn't chosen.
 const realOr = f => { try { return fs.realpathSync(f); } catch { return null; } };
+// A file an agent may have written (a project's): read only if it's a small regular file, never a FIFO or a device, which
+// would block Patchbay or never end.
+function readSmall(f, max = 4e6) {
+  let fd;
+  try { fd = fs.openSync(f, fs.constants.O_RDONLY | fs.constants.O_NONBLOCK); } catch { return null; }
+  try { const st = fs.fstatSync(fd); return st.isFile() && st.size <= max ? fs.readFileSync(fd, 'utf8') : null; } catch { return null; } finally { fs.closeSync(fd); }
+}
+const asDict = o => o && typeof o === 'object' && !Array.isArray(o) ? o : {};
 const firstLine = (f, max = 160) => {
-  try { const m = /^description:\s*(.+)$/m.exec(fs.readFileSync(f, 'utf8').slice(0, 4000)); return m ? m[1].replace(/^["']|["']$/g, '').slice(0, max) : ''; } catch { return ''; }
+  const m = /^description:\s*(.+)$/m.exec((readSmall(f) || '').slice(0, 4000)); return m ? m[1].replace(/^["']|["']$/g, '').slice(0, max) : '';
 };
 function inventoryShape(init, cwd, home = HOME) {
   const plugins = (init.plugins || []).map(p => ({ name: p.name, id: p.source || p.name, path: p.path }));
@@ -369,7 +435,8 @@ function launchPlan(p, inv, cwd, own = { mcp: [] }) {
   const c = p.claude, plan = { strict: false, mcpDeny: [], pluginsOff: [], skillDeny: [], noSkills: !c.builtinSkills };
   if (c.extras === 'all') return plan;
   const pluginOn = new Set(inv.plugins.filter(x => c.plugins.includes(x.id)).map(x => x.name));
-  const chosenMcp = s => pluginOf(s.name) ? pluginOn.has(pluginOf(s.name)) : c.mcp.some(m => m.name === s.name && (own.mcp.includes(s.name) ? m.dir === cwd : m.dir === ''));
+  // Only a plugin's own server goes by its plugin (a project's .mcp.json can name one "plugin:…" too).
+  const chosenMcp = s => s.source === 'plugin' && pluginOf(s.name) ? pluginOn.has(pluginOf(s.name)) : c.mcp.some(m => m.name === s.name && (own.mcp.includes(s.name) ? m.dir === cwd : m.dir === ''));
   // No MCP server at all, not even one a chosen plugin brings: none even starts.
   if (!inv.mcp.some(chosenMcp) && !c.mcp.length) plan.strict = true;
   else plan.mcpDeny = inv.mcp.filter(s => !chosenMcp(s)).map(s => s.prefix || mcpPrefix(s.name));
@@ -435,11 +502,28 @@ function claudeProjects(home = HOME) {
   try { return JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || home, '.claude.json'), 'utf8')).projects || {}; } catch { return {}; }
 }
 // The MCP servers a folder adds itself: its .mcp.json, and those added to Claude Code for that folder only.
+// Its skills too: the folders of its .claude/skills that hold a SKILL.md.
 function projectExtras(cwd, home = HOME) {
   let cfg = {}, file = {};
   try { cfg = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || home, '.claude.json'), 'utf8')); } catch {}
-  try { file = JSON.parse(fs.readFileSync(path.join(cwd, '.mcp.json'), 'utf8')); } catch {}
-  return { mcp: [...new Set([...Object.keys(file.mcpServers || {}), ...Object.keys(cfg.projects?.[cwd]?.mcpServers || {})])] };
+  try { file = JSON.parse(readSmall(path.join(cwd, '.mcp.json')) ?? '{}'); } catch {}
+  let skills = [];
+  try { skills = fs.readdirSync(path.join(cwd, '.claude', 'skills')).slice(0, 500).filter(n => { try { return fs.statSync(path.join(cwd, '.claude', 'skills', n, 'SKILL.md')).isFile(); } catch { return false; } }); } catch {}
+  return { mcp: [...new Set([...Object.keys(asDict(asDict(file).mcpServers)), ...Object.keys(asDict(cfg.projects?.[cwd]?.mcpServers))])], skills };
+}
+// Claude Code's list in a project's folder, without starting Claude Code there: an agent may have written that folder, its
+// git settings included, and Claude Code runs git where it starts. Yours (asked from Patchbay's own empty folder), plus what
+// the project adds, read from its files.
+function withProject(data, cwd, home = HOME) {
+  const extras = projectExtras(cwd, home), names = new Set(data.mcp.map(m => m.name));
+  const skills = data.skills.map(k => ({ ...k, paths: [...k.paths] }));
+  for (const name of extras.skills) {
+    const d = path.join(cwd, '.claude', 'skills', name), paths = [d, realOr(d)].filter(Boolean);
+    const k = skills.find(x => x.name === name && !x.plugin && x.source !== 'claude.ai');
+    if (k) Object.assign(k, { paths: [...new Set([...paths, ...k.paths])], source: 'project', description: firstLine(path.join(d, 'SKILL.md')) || k.description });
+    else skills.push({ name, source: 'project', plugin: null, paths: [...new Set(paths)], description: firstLine(path.join(d, 'SKILL.md')) });
+  }
+  return { ...data, skills, mcp: [...data.mcp.map(m => ({ ...m })), ...extras.mcp.filter(n => !names.has(n)).map(name => ({ name, status: 'not started', prefix: mcpPrefix(name), source: 'yours' }))] };
 }
 
 // What decides Claude Code's list in a folder, as one string: when it changes, the list is asked for again.
@@ -465,4 +549,4 @@ function isTrusted(dir, projects) {
 }
 
 module.exports = { HOME, DIR, PROFILES, LOGS, RECIPES, SECRETS, blank, validate, toSrt, claudeArgs, sandboxNote, explain, parseBlock, mcpPrefix, expand, claudeProjects, isTrusted,
-  projectExtras, inventoryShape, launchPlan, inventoryKey, blockedTools, allowedBins, blockedBins, allowSite, envFor, inHistory, keychainGated, keychainCheck, addRules, programRules, localRules, patchbayPorts };
+  projectExtras, withProject, readSmall, inventoryShape, launchPlan, inventoryKey, blockedTools, allowedBins, blockedBins, allowSite, envFor, inHistory, keychainGated, keychainCheck, addRules, programRules, localRules, patchbayPorts };

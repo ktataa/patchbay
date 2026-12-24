@@ -35,15 +35,20 @@ enum { EPERM = 1, EACCES = 13, EROFS = 30 };
 struct key { u64 dev; u64 ino; };
 // `pre` then anything then `suf` (`exact`: `pre` alone, the whole name).
 struct pattern { u8 used; u8 exact; u8 plen; u8 slen; char pre[PART]; char suf[PART]; };
+// Room for every file the profile guards (a pnpm node_modules kept read only is tens of thousands): memory taken as
+// entries come (BPF_F_NO_PREALLOC), not all at start.
+#define BPF_F_NO_PREALLOC 1
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
-	__uint(max_entries, 65536);
+	__uint(max_entries, 1048576);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct key);
 	__type(value, u8);
 } guarded SEC(".maps");
 struct {
 	__uint(type, BPF_MAP_TYPE_HASH);
 	__uint(max_entries, 65536);
+	__uint(map_flags, BPF_F_NO_PREALLOC);
 	__type(key, struct key);
 	__type(value, u8);
 } dirs SEC(".maps");

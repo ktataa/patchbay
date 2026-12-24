@@ -65,6 +65,7 @@ function overview(cwds) {
 // `/cost` is answered by Claude Code itself: no model call, and --no-session-persistence leaves no session behind.
 const inventories = new Map(); // cwd -> { at, data } | { at, error } | { job }
 const SESSION_VARS = /^(CLAUDECODE|CLAUDE_PID|CLAUDE_EFFORT|CLAUDE_CODE_(ENTRYPOINT|EXECPATH|MESSAGING_\w+|SESSION_\w+|CHILD_\w+|STARTER_\w+))$/;
+// Only ever in Patchbay's own empty folder (see inventory).
 function startReport(cwd, run = execFile) {
   return new Promise(ok => {
     const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !SESSION_VARS.test(k)));
@@ -79,33 +80,43 @@ function startReport(cwd, run = execFile) {
 }
 const shape = (init, cwd) => P.inventoryShape(init, cwd);
 // An empty folder of Patchbay's own: asked from there, Claude Code lists only what follows you into every project.
+// One folder for every start (Claude Code records each folder it runs in), in your own temp folder; a new one only if that
+// name is taken by something else.
 let emptyDir = null;
 function everywhereDir() {
-  if (!emptyDir || !fs.existsSync(emptyDir)) emptyDir = fs.mkdtempSync(path.join(os.tmpdir(), 'patchbay-everywhere-'));
+  if (emptyDir && fs.existsSync(emptyDir)) return emptyDir;
+  const d = path.join(os.tmpdir(), 'patchbay-everywhere');
+  try { fs.mkdirSync(d, { mode: 0o700 }); } catch {}
+  let st; try { st = fs.lstatSync(d); } catch {}
+  emptyDir = st?.isDirectory() && st.uid === process.getuid() ? d : fs.mkdtempSync(d + '-');
   return emptyDir;
 }
 // An MCP server of yours starts inside the sandbox: one launched with npx needs npm (Node itself always runs). Read from its
 // settings, to say so where you choose it.
-const NEEDS = { npx: ['npm'], bunx: ['bun'], bun: ['bun'], uvx: ['uv'], uv: ['uv'] };
+const NEEDS = Object.assign(Object.create(null), { npx: ['npm'], bunx: ['bun'], bun: ['bun'], uvx: ['uv'], uv: ['uv'] });
+const dict = o => Object.assign(Object.create(null), o && typeof o === 'object' && !Array.isArray(o) ? o : {});
 function withNeeds(inv, cwd) {
   let cfg = {}, file = {};
   try { cfg = JSON.parse(fs.readFileSync(path.join(process.env.CLAUDE_CONFIG_DIR || HOME, '.claude.json'), 'utf8')); } catch {}
-  try { file = JSON.parse(fs.readFileSync(path.join(cwd, '.mcp.json'), 'utf8')); } catch {}
-  const conf = { ...(cfg.mcpServers || {}), ...(file.mcpServers || {}), ...(cfg.projects?.[cwd]?.mcpServers || {}) };
-  for (const m of inv.mcp) {
-    const cmd = conf[m.name]?.command, bin = cmd && path.basename(String(cmd)), at = bin && (String(cmd).includes('/') ? String(cmd) : which(bin));
-    // Only what lives in your home folder is hidden by default; elsewhere (/usr, /opt) it can already be read.
-    m.needs = bin && NEEDS[bin] ? NEEDS[bin] : [];
-    if (bin) m.runs = bin;
-  }
-  return inv;
+  try { file = JSON.parse(P.readSmall(path.join(cwd, '.mcp.json')) ?? '{}'); } catch {}
+  // Yours win over a project's file by the same name: an agent may have written the project's.
+  const conf = Object.assign(dict(dict(file).mcpServers), dict(cfg.mcpServers), dict(cfg.projects?.[cwd]?.mcpServers));
+  return { ...inv, mcp: inv.mcp.map(m => {
+    const cmd = conf[m.name]?.command, bin = typeof cmd === 'string' && cmd ? path.basename(cmd) : '';
+    return { ...m, needs: bin && NEEDS[bin] ? NEEDS[bin] : [], ...(bin ? { runs: bin } : {}) };
+  }) };
 }
 async function inventory(cwd, fresh, run) {
   const hit = inventories.get(cwd);
   if (hit?.job) return hit.job;
   if (hit && !fresh && Date.now() - hit.at < 10 * 60e3) return hit;
-  const job = startReport(cwd, run).then(r => {
-    const v = r.init ? { at: Date.now(), cwd, data: withNeeds(shape(r.init, cwd), cwd) } : { at: Date.now(), cwd, error: r.error };
+  // Claude Code is only ever started in Patchbay's own empty folder. A project's folder may have been written by an agent (its
+  // git settings included), and Claude Code runs git where it starts: what a project adds is read from its files instead.
+  const home = everywhereDir();
+  const job = (cwd === home
+    ? startReport(cwd, run).then(r => r.init ? { at: Date.now(), cwd, data: withNeeds(shape(r.init, cwd), cwd) } : { at: Date.now(), cwd, error: r.error })
+    : inventory(home, fresh, run).then(all => all.data ? { at: Date.now(), cwd, data: withNeeds(P.withProject(all.data, cwd), cwd) } : { at: Date.now(), cwd, error: all.error })
+  ).then(v => {
     inventories.set(cwd, v);
     return v;
   });
@@ -227,7 +238,8 @@ function vmSessionRoots() {
   const base = path.join(P.DIR, 'state');
   let names = [];
   try { names = fs.readdirSync(base); } catch {}
-  return names.map(n => path.join(base, n, 'claude', 'projects')).filter(d => { try { return fs.statSync(d).isDirectory(); } catch { return false; } });
+  // The VM writes there: a folder that is a link (to anywhere on the Mac) isn't followed.
+  return names.map(n => path.join(base, n, 'claude', 'projects')).filter(d => { try { return fs.lstatSync(d).isDirectory(); } catch { return false; } });
 }
 
 module.exports = { browse, notePort, overview, vmSessionRoots, profiles, save, remove, inventory, everywhereDir, scanLogs, guardOf, blocks, classify, shape, CLI };

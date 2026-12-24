@@ -29,6 +29,9 @@ pub struct RunConf {
     /// Folders in the VM's memory, the user's, at these paths: where a ticked tool writes (its caches, its login's).
     pub layers: Vec<String>,
     pub hidden: Vec<String>,
+    /// Files with another name on the disk inside a hidden or read-only folder: guarded by what they are, no mount.
+    pub hidden_links: Vec<String>,
+    pub locked_links: Vec<String>,
     /// Secret files kept out by name, anywhere on the shares (`.env`, `*.pem`): `prefix*suffix`, or a whole name.
     pub patterns: Vec<String>,
     /// Folders that become mounts of their own, so they can't be renamed (the way to what is locked).

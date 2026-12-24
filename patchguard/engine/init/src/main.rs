@@ -117,8 +117,12 @@ fn control(console: RawFd) {
         addr.svm_port = CONTROL_VSOCK;
         if libc::bind(fd, &addr as *const _ as *const libc::sockaddr, std::mem::size_of::<libc::sockaddr_vm>() as u32) != 0 || libc::listen(fd, 1) != 0 { return; }
         loop {
-            let c = libc::accept(fd, std::ptr::null_mut(), std::ptr::null_mut());
+            // From the Mac only (CID 2): a connection from inside the VM could otherwise hold the channel.
+            let mut peer: libc::sockaddr_vm = std::mem::zeroed();
+            let mut len = std::mem::size_of::<libc::sockaddr_vm>() as libc::socklen_t;
+            let c = libc::accept4(fd, &mut peer as *mut _ as *mut libc::sockaddr, &mut len, libc::SOCK_CLOEXEC);
             if c < 0 { continue; }
+            if peer.svm_cid != libc::VMADDR_CID_HOST { libc::close(c); continue; }
             for line in std::io::BufReader::new(fs::File::from_raw_fd(c)).lines().map_while(Result::ok) {
                 let n: Vec<u16> = line.split(' ').filter_map(|x| x.parse().ok()).collect();
                 if let [cols, rows] = n[..] {
@@ -165,11 +169,6 @@ struct Guard {
     /// Secret files kept out by name on the shares, and the shares' device (the guard looks only there).
     patterns: Vec<Pattern>,
     shares_dev: u64,
-    /// Other shares' folders, never walked into: Claude Code's private folder is shared on its own, inside Patchguard's
-    /// hidden one.
-    skip: Vec<(u64, u64)>,
-    /// Entries still to look at in the folders walked: a big folder is guarded by its mount beyond that.
-    budget: usize,
 }
 fn kernel_id(m: &fs::Metadata) -> (u64, u64) {
     use std::os::unix::fs::MetadataExt;
@@ -178,29 +177,13 @@ fn kernel_id(m: &fs::Metadata) -> (u64, u64) {
 }
 impl Guard {
     fn rule(&mut self, id: (u64, u64), rule: u8) { let v = self.rules.entry(id).or_insert(rule); *v = (*v).min(rule); }
-    /// A hidden or read-only path; a folder with what it holds when `walk` (a read-only one's folders: LOCKED).
-    fn add(&mut self, path: Option<String>, rule: u8, walk: bool) {
+    /// A hidden or read-only file or folder (a read-only folder: nothing made or removed in it either).
+    fn add(&mut self, path: Option<String>, rule: u8) {
         let Some(path) = path else { return };
         let Ok(m) = fs::symlink_metadata(&path) else { return };
         if m.file_type().is_symlink() { return; }
         self.rule(kernel_id(&m), rule);
-        if !m.is_dir() { return; }
-        if rule == READ_ONLY { *self.dirs.entry(kernel_id(&m)).or_insert(0) |= LOCKED; }
-        let mut stack = if walk { vec![PathBuf::from(path)] } else { vec![] };
-        while let Some(d) = stack.pop() {
-            for e in fs::read_dir(&d).into_iter().flatten().flatten() {
-                if self.budget == 0 { return; }
-                self.budget -= 1;
-                let Ok(m) = e.path().symlink_metadata() else { continue };
-                let id = kernel_id(&m);
-                if m.file_type().is_symlink() || self.skip.contains(&id) { continue; }
-                self.rule(id, rule);
-                if m.is_dir() {
-                    if rule == READ_ONLY { *self.dirs.entry(id).or_insert(0) |= LOCKED; }
-                    stack.push(e.path());
-                }
-            }
-        }
+        if m.is_dir() && rule == READ_ONLY { *self.dirs.entry(kernel_id(&m)).or_insert(0) |= LOCKED; }
     }
     fn is_empty(&self) -> bool { self.rules.is_empty() && self.dirs.is_empty() && self.patterns.is_empty() }
 }
@@ -313,6 +296,9 @@ fn syscall_filter() -> Vec<SockFilter> {
     const KILL: u32 = 0x8000_0000;
     let op = |code, k| SockFilter { code, jt: 0, jf: 0, k };
     let mut f = vec![op(LOAD, 4), SockFilter { code: JEQ, jt: 1, jf: 0, k: AUDIT_ARCH_AARCH64 }, op(RET, KILL), op(LOAD, 0)];
+    // No vsock socket: the agent's only way out is the proxy, over TCP; vsock is the first program's, to talk to the Mac.
+    f.extend([SockFilter { code: JEQ, jt: 0, jf: 3, k: libc::SYS_socket as u32 }, op(LOAD, 16),
+              SockFilter { code: JEQ, jt: 0, jf: 1, k: libc::AF_VSOCK as u32 }, op(RET, ERRNO | libc::EPERM as u32), op(LOAD, 0)]);
     for nr in REFUSED { f.push(SockFilter { code: JEQ, jt: 0, jf: 1, k: nr as u32 }); f.push(op(RET, ERRNO | libc::EPERM as u32)); }
     f.push(op(RET, ALLOW));
     f
@@ -393,16 +379,15 @@ fn main() {
 
     // The real files' identities, before any mask covers their name: what the guard will refuse, under any name. Each
     // as the VM sees it and as it is on the share (under the home folder's layer, they differ). Hidden wins over read only.
-    let skip = rc.mounts.iter().filter_map(|m| fs::symlink_metadata(format!("/shares/{}", m.name)).ok()).map(|m| kernel_id(&m)).collect();
     let patterns = rc.patterns.iter().map(|p| pattern(p).unwrap_or_else(|| die(&format!("the secret pattern \"{p}\" can't be guarded, so nothing runs")))).collect();
     let shares_dev = fs::symlink_metadata("/shares").map(|m| kernel_id(&m).0).unwrap_or_else(|e| die(&format!("no shares: {e}")));
-    let mut guard = Guard { rules: Default::default(), dirs: Default::default(), patterns, shares_dev, skip, budget: 40_000 };
-    // A folder's content is guarded where the VM could write it: elsewhere its mount is enough.
-    let writable = |p: &str| mount_of(&rc, p).is_some_and(|m| m.write);
-    for h in &rc.hidden { guard.add(Some(inside(h)), HIDDEN, true); guard.add(on_share(&rc, h), HIDDEN, true); }
-    for l in &rc.locked { guard.add(Some(inside(l)), READ_ONLY, writable(l)); guard.add(on_share(&rc, l), READ_ONLY, writable(l)); }
+    let mut guard = Guard { rules: Default::default(), dirs: Default::default(), patterns, shares_dev };
+    // What the profile hides or keeps read only, and the files in those folders that have another name on the disk (the
+    // folder's mount doesn't cover that other name; the guard does, by what the file is).
+    for h in rc.hidden.iter().chain(&rc.hidden_links) { guard.add(Some(inside(h)), HIDDEN); guard.add(on_share(&rc, h), HIDDEN); }
+    for l in rc.locked.iter().chain(&rc.locked_links) { guard.add(Some(inside(l)), READ_ONLY); guard.add(on_share(&rc, l), READ_ONLY); }
     // The Mac's own file under one the engine copied in (the real ~/.claude.json, under its filtered copy): hidden.
-    for f in &rc.files { guard.add(on_share(&rc, &f.guest), HIDDEN, false); }
+    for f in &rc.files { guard.add(on_share(&rc, &f.guest), HIDDEN); }
 
     // Pinned first: each folder on the way to something locked becomes a mount of its own, which can't be renamed (a
     // renamed .git, replaced by an unlocked copy, would otherwise leave its locks behind). Still writable.

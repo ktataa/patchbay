@@ -2,6 +2,13 @@
 // Patchbay: see what your agents are doing, live, and how they relate. Zero dependencies.
 // It reads your agents and never changes them. The only thing it saves is the Patchguard profiles you compose.
 'use strict';
+// A number read from a transcript, or 0: the agent writes its sessions' files (Patchguard's sessions especially), and a
+// "number" that is really text must never reach the page.
+const num = v => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+// The same for text: anything else in a text field (an object, a number) becomes "", so the page never chokes on it.
+const str = v => (typeof v === 'string' ? v : '');
+// A map keyed by what a session names (a task id, a server, a skill): no key reaches Object.prototype (`__proto__`).
+const dict = () => Object.create(null);
 const http = require('http');
 const fs = require('fs');
 const path = require('path');
@@ -42,7 +49,7 @@ const now = () => Date.now();
 
 const blankAgent = id => ({ id, engine: 'claude', kind: 'session', parentId: null, sid: null, title: '', cwd: '', model: '',
   status: 'idle', activity: '', activityDesc: false, lastTs: 0, tools: 0, ctx: 0, out: 0,
-  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: {}, events: [],
+  agentType: '', toolUseId: null, origin: '', lastText: '', lastError: '', background: dict(), events: [],
   // Numbers for the session's vitals: tokens, the context size at which it compacts on its own, cache misses,
   // what was loaded at startup, the cost Claude Code recorded (null until a process of it exits).
   tok: { in: 0, cr: 0, cw: 0, out: 0 }, ctxMax: 0, compactions: 0, misses: 0, start: null, cost: null, effort: '' });
@@ -82,8 +89,13 @@ function flush() {
   for (const [id, evs] of pendEv) batch.push({ op: 'ev', id, evs, replace: id.startsWith('o:') });
   dirty.clear(); pendEv.clear();
   if (!batch.length) return;
-  const msg = `data: ${JSON.stringify(batch)}\n\n`;
+  const msg = `data: ${toJson(batch)}\n\n`;
   for (const c of clients) c.write(msg);
+}
+// A list written out item by item if it must: one item a transcript made too deep to write is left out, not the list (nor
+// the server, from a timer).
+function toJson(list) {
+  try { return JSON.stringify(list); } catch { return `[${list.map(x => { try { return JSON.stringify(x); } catch { return ''; } }).filter(Boolean).join(',')}]`; }
 }
 function recent(a, limit) {
   if (a.events.length <= limit) return a.events;
@@ -95,7 +107,8 @@ function recent(a, limit) {
   return tail;
 }
 function snapshot() {
-  const list = [...agents.values()];
+  // A session whose values can't be written out (nested too deep) is left out, not every session.
+  const list = [...agents.values()].filter(a => { try { JSON.stringify(summary(a)); JSON.stringify(recent(a, SNAP_EVENTS)); return true; } catch { return false; } });
   return { op: 'snap', openCode: openCode.connected, agents: list.map(summary), events: Object.fromEntries(list.map(a => [a.id, recent(a, SNAP_EVENTS).filter(e => e.k !== 'think')])) };
 }
 
@@ -141,7 +154,7 @@ function attachment(a, x, ts) {
   switch (x.type) {
     case 'hook_stopped_continuation': pushEv(a, { t: ts, k: 'sys', s: `Stopped by a hook: ${x.message || ''}` }); setStatus(a, 'idle', ''); break;
     case 'hook_success': case 'hook_non_blocking_error': case 'hook_blocking_error': case 'hook_cancelled':
-      pushEv(a, { t: ts, k: 'hook', s: x.hookName || x.hookEvent || 'Hook', cmd: oneLine(x.command, 200), ms: x.durationMs || 0, ok: x.type === 'hook_success' && !x.exitCode });
+      pushEv(a, { t: ts, k: 'hook', s: x.hookName || x.hookEvent || 'Hook', cmd: oneLine(x.command, 200), ms: num(x.durationMs), ok: x.type === 'hook_success' && !x.exitCode });
       break;
     case 'skill_listing': if (x.isInitial !== false) { st().skills = x.skillCount || (x.names || []).length; touch(a); } break;
     case 'mcp_instructions_delta': for (const n of x.addedNames || []) (st().mcp ||= {})[n] = 1; break;
@@ -174,46 +187,48 @@ function skillLoaded(a, c, ts) {
 function parseClaude(a, d) {
   const t = d.timestamp ? Date.parse(d.timestamp) : 0;
   if (t > a.lastTs) a.lastTs = t;
-  if (!a.cwd && d.cwd) a.cwd = d.cwd;
-  if (!a.sid && d.sessionId) a.sid = d.sessionId;
-  if (!a.origin && d.entrypoint) a.origin = d.entrypoint;
+  if (!a.cwd && str(d.cwd)) a.cwd = d.cwd;
+  if (!a.sid && str(d.sessionId)) a.sid = d.sessionId;
+  if (!a.origin && str(d.entrypoint)) a.origin = d.entrypoint;
   const ts = t || now();
   switch (d.type) {
-    case 'ai-title': case 'custom-title': a.title = d.aiTitle || d.customTitle || a.title; touch(a); break;
-    case 'summary': if (!a.title) { a.title = d.summary; touch(a); } break;
+    case 'ai-title': case 'custom-title': a.title = str(d.aiTitle) || str(d.customTitle) || a.title; touch(a); break;
+    case 'summary': if (!a.title) { a.title = str(d.summary); touch(a); } break;
     case 'call-started': { const l = toolLine(d.name, d.input); pushEv(a, { t: ts, k: 'go', id: d.toolUseId }); setStatus(a, 'working', `${d.name}: ${l.s}`); a.activityDesc = !!l.desc; break; }
     case 'cost-state': {
       // Written when a Claude Code process exits (no timestamp), cumulative for that process: keep the last per process.
       const models = {};
-      for (const [m, u] of Object.entries(d.modelUsage || {})) if (u?.costUSD) models[m] = u.costUSD;
-      (a._costs ||= {})[d.startTime || 0] = { usd: +d.totalCostUSD || 0, models, api: +d.totalAPIDuration || 0, tool: +d.totalToolDuration || 0 };
+      for (const [m, u] of Object.entries(d.modelUsage || {})) if (num(u?.costUSD)) models[m] = num(u.costUSD);
+      (a._costs ||= dict())[num(d.startTime)] = { usd: num(+d.totalCostUSD), models, api: num(+d.totalAPIDuration), tool: num(+d.totalToolDuration) };
       a.cost = Object.values(a._costs).reduce((n, c) => n + c.usd, 0);
       pushEv(a, { t: a.lastTs || ts, k: 'cost' });
       touch(a); break;
     }
     case 'pr-link':
-      if (d.prUrl && !(a._prs ||= new Set()).has(d.prUrl)) { a._prs.add(d.prUrl); pushEv(a, { t: ts, k: 'pr', n: d.prNumber, url: String(d.prUrl), s: `Opened pull request #${d.prNumber}` }); }
+      // A pull request's address: https on a site of the internet only (a session's file says it; it becomes a link).
+      const prUrl = typeof d.prUrl === 'string' && /^https:\/\/(?!(localhost|127\.|\[|0\.|10\.|192\.168\.|169\.254\.)|[^/]*\.local[:/])[^\s/]+\//i.test(d.prUrl) ? d.prUrl : '';
+      if (prUrl && !(a._prs ||= new Set()).has(prUrl)) { a._prs.add(prUrl); pushEv(a, { t: ts, k: 'pr', n: num(d.prNumber), url: prUrl, s: `Opened pull request #${num(d.prNumber)}` }); }
       break;
-    case 'permission-mode': a.pmode = d.permissionMode || a.pmode; break;
-    case 'api-request': { const e = d.params?.output_config?.effort; if (e && e !== a.effort) { a.effort = e; touch(a); } break; }
+    case 'permission-mode': a.pmode = str(d.permissionMode) || a.pmode; break;
+    case 'api-request': { const e = str(d.params?.output_config?.effort); if (e && e !== a.effort) { a.effort = e; touch(a); } break; }
     case 'api-request-shape': startShape(a, d.shape); break;
     case 'queue-operation':
       if (d.operation === 'enqueue' && typeof d.content === 'string' && d.content.includes('<task-notification>')) bgNotice(a, d.content, ts);
       break;
     case 'attachment': attachment(a, d.attachment || {}, ts); break;
     case 'system':
-      if (d.subtype === 'turn_duration') { pushEv(a, { t: ts, k: 'turn', ms: d.durationMs }); setStatus(a, 'idle', ''); }
+      if (d.subtype === 'turn_duration') { pushEv(a, { t: ts, k: 'turn', ms: num(d.durationMs) }); setStatus(a, 'idle', ''); }
       else if (d.subtype === 'compact_boundary') {
-        const c = d.compactMetadata || {};
+        const m = d.compactMetadata || {}, c = { preTokens: num(m.preTokens), postTokens: num(m.postTokens), durationMs: num(m.durationMs), trigger: String(m.trigger || '') };
         a.compactions++;
         if (c.trigger === 'auto' && c.preTokens > a.ctxMax) a.ctxMax = c.preTokens;
         pushEv(a, { t: ts, k: 'sys', s: 'Context compacted', cmp: { pre: c.preTokens || 0, post: c.postTokens || 0, trig: c.trigger || '', ms: c.durationMs || 0 } });
         touch(a);
-      } else if (d.subtype === 'api_error') pushEv(a, { t: ts, k: 'err', s: oneLine(d.content || d.error?.message || 'API error', 400), ...(d.retryAttempt ? { retry: d.retryAttempt, max: d.maxRetries } : {}) });
+      } else if (d.subtype === 'api_error') pushEv(a, { t: ts, k: 'err', s: oneLine(d.content || d.error?.message || 'API error', 400), ...(num(d.retryAttempt) ? { retry: num(d.retryAttempt), max: num(d.maxRetries) } : {}) });
       else if (d.subtype === 'stop_hook_summary') {
         // With several Stop hooks and an error, the record does not say which one failed: ok is then unknown (null).
         const hs = d.hookInfos || [], failed = (d.hookErrors || []).length > 0;
-        for (const h of hs) pushEv(a, { t: ts, k: 'hook', s: stopName(h.command), cmd: oneLine(h.command, 200), ms: h.durationMs || 0, ok: !failed ? true : hs.length === 1 ? false : null });
+        for (const h of hs) pushEv(a, { t: ts, k: 'hook', s: stopName(h.command), cmd: oneLine(h.command, 200), ms: num(h.durationMs), ok: !failed ? true : hs.length === 1 ? false : null });
       }
       else if (d.subtype === 'model_refusal_fallback') pushEv(a, { t: ts, k: 'sys', s: `${d.originalModel || 'The model'} declined, ${d.fallbackModel || 'another model'} took over` });
       break;
@@ -225,10 +240,10 @@ function parseClaude(a, d) {
         if (b.type === 'tool_result') {
           const text = blockText(b.content), r = d.toolUseResult;
           const task = (r && typeof r === 'object' && (r.backgroundTaskId || r.taskId)) || (/running in background with ID: (\w+)|\(task (\w+)/.exec(text) || []).slice(1).find(Boolean);
-          const pd = d.permissionDecision || {}, deny = d.toolDenialKind || (pd.decision === 'reject' ? 'rejected' : '');
-          const by = pd.source ? (String(pd.source).startsWith('user') ? 'you' : pd.reasonType || 'settings') : '';
-          pushEv(a, { t: ts, k: 'tres', id: b.tool_use_id, ok: !b.is_error, s: clip(text, 1500), ...(task ? { task } : {}),
-            ...(by ? { by } : {}), ...(deny ? { deny, ...(pd.classifierCategory ? { cat: pd.classifierCategory } : {}) } : {}) });
+          const pd = d.permissionDecision || {}, deny = str(d.toolDenialKind) || (pd.decision === 'reject' ? 'rejected' : '');
+          const by = pd.source ? (String(pd.source).startsWith('user') ? 'you' : str(pd.reasonType) || 'settings') : '';
+          pushEv(a, { t: ts, k: 'tres', id: str(b.tool_use_id), ok: !b.is_error, s: clip(text, 1500), ...(str(task) ? { task: str(task) } : {}),
+            ...(by ? { by } : {}), ...(deny ? { deny, ...(str(pd.classifierCategory) ? { cat: str(pd.classifierCategory) } : {}) } : {}) });
           const bg = a.background[b.tool_use_id];
           if (bg && (b.is_error || !task)) delete a.background[b.tool_use_id]; else if (bg) bg.task = task;
           // A background command the agent stopped is over, whether or not a notice follows.
@@ -252,8 +267,8 @@ function parseClaude(a, d) {
     }
     case 'assistant': {
       const m = d.message || {};
-      if (m.model && m.model !== '<synthetic>') a.model = m.model;
-      const u = m.usage;
+      if (str(m.model) && m.model !== '<synthetic>') a.model = m.model;
+      const u = m.usage && Object.fromEntries(Object.entries(m.usage).map(([k, v]) => [k, num(v)]));
       if (u) {
         a.ctx = (u.input_tokens || 0) + (u.cache_creation_input_tokens || 0) + (u.cache_read_input_tokens || 0);
         // One response is written as one line per content block, each repeating its usage: count it once.
@@ -265,7 +280,7 @@ function parseClaude(a, d) {
           msgs.set(key, rec);
           pushEv(a, rec.use);
           const miss = m.diagnostics?.cache_miss_reason;
-          if (miss?.cache_missed_input_tokens) { a.misses++; pushEv(a, { t: ts, k: 'miss', why: miss.type || '', n: miss.cache_missed_input_tokens }); }
+          if (num(miss?.cache_missed_input_tokens)) { a.misses++; pushEv(a, { t: ts, k: 'miss', why: String(miss.type || ''), n: num(miss.cache_missed_input_tokens) }); }
         }
         const dOut = Math.max(0, (u.output_tokens || 0) - rec.out);
         a.out += dOut; a.tok.out += dOut; rec.out = Math.max(rec.out, u.output_tokens || 0); rec.use.o += dOut;
@@ -281,9 +296,9 @@ function parseClaude(a, d) {
           if (sub && sub.id !== a.id && sub.parentId !== a.id) { sub.parentId = a.id; touch(sub); }
           const l = toolLine(b.name, b.input), i = b.input || {};
           const bg = (i.run_in_background || b.name === 'Monitor') && b.name !== 'Agent' && b.name !== 'Task';
-          const target = STOPPERS.test(b.name) || /^(TaskOutput|BashOutput)$/.test(b.name) ? i.task_id || i.shell_id || i.bash_id : undefined;
-          pushEv(a, { t: ts, k: 'tool', id: b.id, n: b.name, ...l, ...(bg ? { bg: 1 } : {}), ...(target ? { target } : {}) });
-          if (bg) a.background[b.id] = { id: b.id, n: b.name, s: l.s, d: l.d || '', t: ts };
+          const target = STOPPERS.test(b.name) || /^(TaskOutput|BashOutput)$/.test(b.name) ? str(i.task_id) || str(i.shell_id) || str(i.bash_id) : undefined;
+          pushEv(a, { t: ts, k: 'tool', id: str(b.id), n: str(b.name), ...l, ...(bg ? { bg: 1 } : {}), ...(target ? { target } : {}) });
+          if (bg) a.background[b.id] = { id: str(b.id), n: str(b.name), s: l.s, d: l.d || '', t: ts };
           if (target && STOPPERS.test(b.name)) (a._stops ||= new Map()).set(b.id, target);
           if (b.name === 'SubagentHandback' && a.kind === 'subagent') a._finished = true;
           if (b.name === 'Skill') a._skillAsked = true;
@@ -305,8 +320,8 @@ function parseCodex(a, d) {
   if (t > a.lastTs) a.lastTs = t;
   const ts = t || now();
   const p = d.payload || {};
-  if (d.type === 'session_meta') { a.cwd = p.cwd || a.cwd; a.sid = p.id || a.sid; touch(a); }
-  else if (d.type === 'turn_context') { a.model = p.model || a.model; touch(a); }
+  if (d.type === 'session_meta') { a.cwd = str(p.cwd) || a.cwd; a.sid = p.id || a.sid; touch(a); }
+  else if (d.type === 'turn_context') { a.model = str(p.model) || a.model; touch(a); }
   else if (d.type === 'event_msg') {
     if (p.type === 'user_message') {
       const s = String(p.message || '').replace(/^# Context from my IDE setup:[\s\S]*?## My request for Codex:\s*/, '');
@@ -316,8 +331,8 @@ function parseCodex(a, d) {
     } else if (p.type === 'agent_message') pushEv(a, { t: ts, k: 'text', s: clip(p.message, 8000) });
     else if (p.type === 'agent_reasoning') pushEv(a, { t: ts, k: 'think', s: clip(p.text, 2000) });
     else if (p.type === 'token_count' && p.info) {
-      a.ctx = p.info.last_token_usage?.input_tokens || a.ctx;
-      a.out = p.info.total_token_usage?.output_tokens || a.out; touch(a);
+      a.ctx = num(p.info.last_token_usage?.input_tokens) || a.ctx;
+      a.out = num(p.info.total_token_usage?.output_tokens) || a.out; touch(a);
     } else if (p.type === 'task_complete') setStatus(a, 'idle', '');
     else if (p.type === 'turn_aborted') { pushEv(a, { t: ts, k: 'sys', s: 'Interrupted' }); setStatus(a, 'idle', ''); }
     else if (p.type === 'error') pushEv(a, { t: ts, k: 'err', s: oneLine(p.message, 400) });
@@ -368,13 +383,19 @@ function classify(file) {
 }
 
 function readMeta(metaFile) {
-  let m; try { m = JSON.parse(fs.readFileSync(metaFile, 'utf8')); } catch { return; }
+  // A small regular file, opened without following a link or waiting (a FIFO): the agent writes the VM's folders.
+  let m;
+  try {
+    const fd = fs.openSync(metaFile, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try { const st = fs.fstatSync(fd); if (!st.isFile() || st.size > 64e3) return; m = JSON.parse(fs.readFileSync(fd, 'utf8')); } finally { fs.closeSync(fd); }
+  } catch { return; }
+  if (!m || typeof m !== 'object') return;
   const rel = path.relative(claudeRootOf(metaFile) || CLAUDE_ROOT, metaFile).split(path.sep);
   const id = `${idFor('claude', rel[1])}/${rel[3].slice(6, -10)}`;
   const a = agents.get(id); if (!a) return;
-  a.agentType = m.agentType || a.agentType;
-  if (m.description) a.title = m.description;
-  if (m.model) a.model = m.model;
+  a.agentType = str(m.agentType) || a.agentType;
+  if (str(m.description)) a.title = m.description;
+  if (str(m.model)) a.model = m.model;
   if (m.toolUseId) { subByTool.set(m.toolUseId, id); a.toolUseId = m.toolUseId; a.parentId = toolOwner.get(m.toolUseId) || a.parentId; }
   if (m.finished) { a._finished = true; setStatus(a, 'done', ''); }
   touch(a);
@@ -382,39 +403,59 @@ function readMeta(metaFile) {
 
 function readNew(file, initial) {
   let info = files.get(file);
-  if (!info) { const c = classify(file); if (!c) return; info = { ...c, offset: 0, rest: Buffer.alloc(0) }; files.set(file, info); agentFile.set(c.agentId, file); }
+  if (!info) { const c = classify(file); if (!c) return; let real; try { real = fs.realpathSync(file); } catch { return; } info = { ...c, real, offset: 0, rest: Buffer.alloc(0) }; files.set(file, info); agentFile.set(c.agentId, file); }
   let size; try { size = fs.statSync(file).size; } catch { return; }
   if (size < info.offset) { info.offset = 0; info.rest = Buffer.alloc(0); }
   if (size === info.offset) return;
   let start = info.offset, skipFirst = false;
   const a = agents.get(info.agentId); if (!a) return;
-  if (initial && size - start > TAIL_BYTES) { start = size - TAIL_BYTES; skipFirst = true; scanHead(file, a, info.engine); }
+  if (initial && size - start > TAIL_BYTES) { start = size - TAIL_BYTES; skipFirst = true; scanHead(file, a, info); }
+  // At most the tail's size at once: a file that grows by gigabytes at a time is read from its end.
+  if (size - start > TAIL_BYTES) { start = size - TAIL_BYTES; skipFirst = true; info.rest = Buffer.alloc(0); }
   const buf = Buffer.alloc(size - start);
-  const fd = fs.openSync(file, 'r');
-  try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
+  let fd; try { fd = openLog(file, info); } catch { return; }
+  try { fs.readSync(fd, buf, 0, buf.length, start); } catch { return; } finally { fs.closeSync(fd); }
   info.offset = size;
   const all = Buffer.concat([info.rest, buf]);
-  const cut = all.lastIndexOf(10);
+  const cut = all.lastIndexOf(10), dropFirst = info.cutLine;
   info.rest = all.subarray(cut + 1);
+  if (cut >= 0) info.cutLine = false;
+  // A line that never ends is dropped past the tail's size, with the rest of it when it comes: not kept growing in memory.
+  if (info.rest.length > TAIL_BYTES) { info.rest = Buffer.alloc(0); info.cutLine = true; }
   if (cut < 0) return;
   const lines = all.subarray(0, cut).toString('utf8').split('\n');
-  if (skipFirst) lines.shift();
+  if (skipFirst || dropFirst) lines.shift();
   const parse = info.engine === 'claude' ? parseClaude : parseCodex;
-  for (const l of lines) { if (!l) continue; let d; try { d = JSON.parse(l); } catch { continue; } parse(a, d); }
+  for (const l of lines) parseLine(a, parse, l);
+}
+// A session's file, opened as a regular file without following a link or waiting (a FIFO), and still where it was found:
+// the agent writes the VM's folders, and could swap the file, or a folder above it, for a link.
+function openLog(file, info) {
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try { if (!fs.fstatSync(fd).isFile() || fs.realpathSync(file) !== info.real) throw new Error('not the file found'); } catch (e) { fs.closeSync(fd); throw e; }
+  return fd;
+}
+// One line of a session's file: an object, or skipped; a line the parser can't take is skipped, never the server's end.
+function parseLine(a, parse, l) {
+  if (!l) return;
+  let d; try { d = JSON.parse(l); } catch { return; }
+  if (!d || typeof d !== 'object' || Array.isArray(d)) return;
+  try { parse(a, d); } catch {}
 }
 
 // When only the tail of a long transcript is read, pick up its title from the head.
-function scanHead(file, a, engine) {
-  const buf = Buffer.alloc(64 * 1024);
-  const fd = fs.openSync(file, 'r');
-  let n; try { n = fs.readSync(fd, buf, 0, buf.length, 0); } finally { fs.closeSync(fd); }
+function scanHead(file, a, info) {
+  const engine = info.engine, buf = Buffer.alloc(64 * 1024);
+  let fd; try { fd = openLog(file, info); } catch { return; }
+  let n; try { n = fs.readSync(fd, buf, 0, buf.length, 0); } catch { return; } finally { fs.closeSync(fd); }
   for (const l of buf.subarray(0, n).toString('utf8').split('\n').slice(0, -1)) {
     let d; try { d = JSON.parse(l); } catch { continue; }
+    if (!d || typeof d !== 'object') continue;
     if (engine === 'claude' && (d.type === 'ai-title' || d.type === 'summary' || (d.type === 'user' && !d.isMeta && typeof d.message?.content === 'string' && !isNoise(d.message.content)))) {
-      a.title = d.aiTitle || d.summary || a.title || oneLine(d.message.content, 80);
+      a.title = str(d.aiTitle) || str(d.summary) || a.title || oneLine(d.message.content, 80);
       if (d.type === 'ai-title') return;
     }
-    if (engine === 'codex' && d.type === 'session_meta') { a.cwd = d.payload?.cwd; a.sid = d.payload?.id; }
+    if (engine === 'codex' && d.type === 'session_meta') { a.cwd = str(d.payload?.cwd); a.sid = str(d.payload?.id); }
   }
 }
 
@@ -429,6 +470,7 @@ function walk(dir, depth, out) {
 
 function watchRoot(root, depth) {
   if (!fs.existsSync(root)) return;
+  const rootReal = fs.realpathSync(root);
   const found = [];
   walk(root, depth, found);
   // Main transcripts first so helpers can find the tool call that started them.
@@ -445,6 +487,9 @@ function watchRoot(root, depth) {
         const list = [...pending]; pending.clear();
         list.sort((x, y) => x.includes('subagents') - y.includes('subagents'));
         for (const f of list) {
+          // A link is never followed, not even a folder swapped for one on the way: in a VM's folder the agent writes, it
+          // could lead anywhere on the Mac. The file's true path must still be inside the watched folder.
+          try { if (fs.lstatSync(f).isSymbolicLink() || !fs.realpathSync(f).startsWith(rootReal + path.sep)) continue; } catch { continue; }
           if (f.endsWith('.jsonl')) readNew(f, !files.has(f));
           else if (f.endsWith('.meta.json')) readMeta(f);
         }
@@ -586,13 +631,13 @@ function parseFull(id) {
   const hit = parsed.get(id);
   if (hit?.size === size) return hit.tmp;
   try {
-    const start = Math.max(0, size - HISTORY_MAX), fd = fs.openSync(file, 'r');
+    const start = Math.max(0, size - HISTORY_MAX), fd = openLog(file, info);
     buf = Buffer.alloc(size - start);
     try { fs.readSync(fd, buf, 0, buf.length, start); } finally { fs.closeSync(fd); }
   } catch { return null; }
   const tmp = { ...blankAgent(id), tok: { in: 0, cr: 0, cw: 0, out: 0 }, kind: agents.get(id)?.kind || 'session', _quiet: true };
   const parse = info.engine === 'claude' ? parseClaude : parseCodex;
-  for (const l of buf.toString('utf8').split('\n')) { if (!l) continue; let d; try { d = JSON.parse(l); } catch { continue; } parse(tmp, d); }
+  for (const l of buf.toString('utf8').split('\n')) parseLine(tmp, parse, l);
   // Kept as the page receives it: no thinking, long texts cut. A cached session then weighs little.
   tmp.events = tmp.events.filter(e => e.k !== 'think').map(e => ({ ...e, ...(typeof e.s === 'string' ? { s: clip(e.s, e.k === 'text' || e.k === 'user' ? 3000 : e.k === 'tres' ? 400 : 600) } : {}), ...(e.d ? { d: clip(e.d, 600) } : {}) }));
   parsed.delete(id); parsed.set(id, { size, tmp });
@@ -675,12 +720,12 @@ function runTimes(evs, t0, t1, helperSpans = []) {
 function sections(id, evs, crew, t0, t1) {
   const allEvs = [...evs.map(e => ({ e, who: id })), ...crew.flatMap(x => x.p.events.map(e => ({ e, who: x.live.id })))];
   const leadUses = evs.filter(e => e.k === 'use');
-  const misses = allEvs.filter(x => x.e.k === 'miss').map(x => x.e), why = {};
+  const misses = allEvs.filter(x => x.e.k === 'miss').map(x => x.e), why = dict();
   for (const m of misses) why[m.why] = (why[m.why] || 0) + 1;
 
   const toolById = new Map(allEvs.filter(x => x.e.k === 'tool').map(x => [x.e.id, x.e]));
   const goById = new Map(allEvs.filter(x => x.e.k === 'go').map(x => [x.e.id, x.e.t]));
-  const decided = {}, blocked = [];
+  const decided = dict(), blocked = [];
   for (const { e } of allEvs) if (e.k === 'tres') {
     // Answering a question or a plan is not approving a call.
     const asked = /^(AskUserQuestion|ExitPlanMode)$/.test(toolById.get(e.id)?.n || '');
@@ -688,14 +733,14 @@ function sections(id, evs, crew, t0, t1) {
     if (e.deny) blocked.push({ t: e.t, tool: toolById.get(e.id)?.n || '', what: toolById.get(e.id)?.s || '', why: e.deny, ...(e.cat ? { cat: e.cat } : {}) });
   }
 
-  const skills = {}, mcp = {}, hooks = {};
+  const skills = dict(), mcp = dict(), hooks = dict();
   const resById = new Map(allEvs.filter(x => x.e.k === 'tres').map(x => [x.e.id, x.e]));
   for (const { e } of allEvs) {
     // A plugin's skill is called plugin:name, and its folder is just name.
     if (e.k === 'tool' && e.n === 'Skill') { const s = skills[skillKey(e.s)] ||= { name: e.s, calls: 0, by: e.via === 'you' ? 'you' : 'agent' }; s.calls++; s.name = e.s; }
-    if (e.k === 'tool' && e.n.startsWith('mcp__')) {
+    if (e.k === 'tool' && str(e.n).startsWith('mcp__')) {
       const [, server, tool] = /^mcp__(.+?)__(.*)$/.exec(e.n) || [, e.n, ''], r = resById.get(e.id);
-      const s = mcp[server] ||= { server, calls: 0, errors: 0, fromCall: [], fromStart: [], tools: {} };
+      const s = mcp[server] ||= { server, calls: 0, errors: 0, fromCall: [], fromStart: [], tools: dict() };
       s.calls++; s.tools[tool] = (s.tools[tool] || 0) + 1;
       if (r) { if (!r.ok) s.errors++; s.fromCall.push(r.t - e.t); if (goById.has(e.id)) s.fromStart.push(r.t - goById.get(e.id)); }
     }
@@ -828,10 +873,13 @@ async function loadSession(id, provider = openCode) {
 const MIME = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' };
 // The page runs only its own script, and no other site may frame it.
 const HEADERS = {
-  'content-security-policy': "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+  'content-security-policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
   'x-content-type-options': 'nosniff', 'referrer-policy': 'no-referrer',
 };
-const send = (res, code, obj) => { res.writeHead(code, { ...HEADERS, 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(JSON.stringify(obj)); };
+const send = (res, code, obj) => {
+  let body; try { body = JSON.stringify(obj); } catch { [code, body] = [500, '{"error":"This session holds a value too deep to send."}']; }
+  res.writeHead(code, { ...HEADERS, 'content-type': 'application/json', 'cache-control': 'no-store' }); res.end(body);
+};
 
 function route(req, res) {
   const url = new URL(req.url, 'http://localhost'), p = url.pathname;
@@ -840,6 +888,9 @@ function route(req, res) {
   // Other pages open in your browser (even on another localhost port) may not make Patchbay read or scan anything.
   const site = req.headers['sec-fetch-site'];
   if (site && site !== 'same-origin' && site !== 'none') return send(res, 403, { error: 'Requests from other sites are refused.' });
+  // A link (in a session's text, say) opens a page: only the report, a plain read, may be opened that way. The rest is
+  // asked for by Patchbay's own page (fetch), and some of it acts (lists a project's tools by starting Claude Code).
+  if (p.startsWith('/api/') && !p.startsWith('/api/report/') && req.headers['sec-fetch-mode'] === 'navigate') return send(res, 403, { error: 'Open Patchbay itself, not this address.' });
   const term = req.method === 'POST' && p.match(/^\/api\/agents\/(.+)\/terminal$/);
   // Its only action, so it takes a request from Patchbay's own page and nothing else.
   if (term && req.headers.origin === `http://${req.headers.host}`) {
@@ -956,6 +1007,6 @@ function start() {
 }
 
 if (require.main === module) start();
-module.exports = { parseClaude, parseCodex, ensureAgent, agents, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
+module.exports = { openLog, toJson, parseLine, parseClaude, parseCodex, ensureAgent, agents, toolOwner, blankAgent, readRegistry, pickFolder, hostOf, PICK_TAB,
   report, runTimes, serverLabel, readNew,
   publishOpenCode, unavailableOpenCode, history, loadSession, getPatterns, connectionChanged };

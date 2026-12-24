@@ -89,6 +89,9 @@ pub struct Plan {
     pub home_layer: bool,
     /// Hidden in the VM: an empty folder or file is mounted over each.
     pub hidden: Vec<PathBuf>,
+    /// Files with another name on the disk (hard links) inside a hidden or read-only folder: guarded by what they are.
+    pub hidden_links: Vec<PathBuf>,
+    pub locked_links: Vec<PathBuf>,
     /// The secret files kept out by name, at any depth of what is shared (`.env`, `*.pem`…): the VM's kernel refuses
     /// them wherever they are, so no search of the shared folders is needed (none could be complete: a home folder is
     /// too big).
@@ -112,8 +115,11 @@ pub struct Plan {
 }
 
 /// Claude Code's own sites: its API, and the sign-in it renews.
-/// How deep the copy of a ticked tool's folder goes.
+/// How far a search of a shared folder goes (for secrets with other names; the copy of a ticked tool's folder).
 const WALK_DEPTH: usize = 12;
+/// How many entries a search for files with other names goes through before it stops: a folder you keep out that holds
+/// more can't be guaranteed, and the run doesn't start.
+const LINK_WALK: usize = 1_000_000;
 /// A ticked tool's folder is copied into its layer when it holds at most this much (a login's cache, not a package cache).
 const SEED_FILES: usize = 2000;
 const SEED_BYTES: u64 = 16 << 20;
@@ -187,6 +193,32 @@ fn name_matches(name: &str, pattern: &str) -> bool {
     }
 }
 
+/// The files with other names on the disk (hard links) under `root` (a folder or a file), at any depth, each with its
+/// identity on the Mac and its number of names; and the first folder the walk couldn't see into (one it can't list, or
+/// `root` itself past `LINK_WALK` entries). Links aren't followed, and a folder has one name, so the walk ends.
+struct Walk { files: Vec<(PathBuf, (u64, u64), u64)>, blocked: Option<PathBuf> }
+fn links(root: &Path) -> Walk {
+    use std::os::unix::fs::MetadataExt;
+    let mut w = Walk { files: vec![], blocked: None };
+    let Ok(m) = root.symlink_metadata() else { return w };
+    if !m.is_dir() { if m.is_file() && m.nlink() > 1 { w.files.push((root.to_path_buf(), (m.dev(), m.ino()), m.nlink())) } return w; }
+    let (mut stack, mut seen) = (vec![root.to_path_buf()], 0usize);
+    while let Some(dir) = stack.pop() {
+        let entries = match std::fs::read_dir(&dir) {
+            Ok(e) => e,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => { w.blocked.get_or_insert(dir); continue }
+        };
+        for e in entries.flatten() {
+            seen += 1;
+            if seen > LINK_WALK { w.blocked = Some(root.to_path_buf()); return w; }
+            let Ok(m) = e.path().symlink_metadata() else { continue };
+            if m.is_dir() { stack.push(e.path()) } else if m.is_file() && m.nlink() > 1 { w.files.push((e.path(), (m.dev(), m.ino()), m.nlink())) }
+        }
+    }
+    w
+}
+
 /// The files of a tool's folder, for its layer in the VM: when there are at most 2000 and 16 MB of them (a login's cache;
 /// a package cache is bigger, and its layer starts empty: false). Regular files only, links not followed.
 fn seed(dir: &Path, copies: &mut Vec<PathBuf>) -> bool {
@@ -202,7 +234,7 @@ fn seed(dir: &Path, copies: &mut Vec<PathBuf>) -> bool {
     true
 }
 
-/// A file's content in short (FNV-1a), or a folder's entries (names, kinds, sizes, times; 4 levels, 5000 entries): after
+/// A file's content in short (FNV-1a), or a folder's entries (names, kinds, sizes, times, at any depth, up to 50,000): after
 /// a run, a locked file or folder that changed is reported.
 pub fn fingerprint(p: &Path) -> Option<u64> {
     use std::os::unix::fs::MetadataExt;
@@ -213,10 +245,11 @@ pub fn fingerprint(p: &Path) -> Option<u64> {
     let (mut stack, mut items) = (vec![(p.to_path_buf(), 0usize)], vec![]);
     while let Some((d, depth)) = stack.pop() {
         for e in std::fs::read_dir(&d).into_iter().flatten().flatten() {
-            if items.len() >= 5000 { break; }
+            if items.len() >= 50_000 { break; }
             let Ok(m) = e.path().symlink_metadata() else { continue };
-            items.push(format!("{}|{:?}|{}|{}.{}", e.path().strip_prefix(p).unwrap_or(&e.path()).display(), m.file_type(), m.len(), m.mtime(), m.mtime_nsec()));
-            if m.is_dir() && depth < 4 { stack.push((e.path(), depth + 1)); }
+            // ctime and inode too: a changed file whose modification time was put back still shows.
+            items.push(format!("{}|{:?}|{}|{}.{}|{}.{}|{}", e.path().strip_prefix(p).unwrap_or(&e.path()).display(), m.file_type(), m.len(), m.mtime(), m.mtime_nsec(), m.ctime(), m.ctime_nsec(), m.ino()));
+            if m.is_dir() { stack.push((e.path(), depth + 1)); }
         }
     }
     items.sort();
@@ -226,7 +259,9 @@ pub fn fingerprint(p: &Path) -> Option<u64> {
 /// Patchguard's own folders, never the agent's: `data`, its profiles, logs and each profile's private state (never
 /// shared); `program`, the engine and the command that start the VM on the Mac (never writable, as the agent could
 /// otherwise change what runs at the next start).
-pub struct Own<'a> { pub data: &'a Path, pub program: &'a Path }
+/// `runs`: where every run of yours notes its shares, so two that could swap each other's folders never start together;
+/// never shared (an agent there could take a run's note away).
+pub struct Own<'a> { pub data: &'a Path, pub program: &'a Path, pub runs: &'a Path }
 
 /// Why a folder can't be shared at all, or None: too broad, another name for the whole disk, or Patchguard's own data.
 /// `path`, `home` and `data` are real (see `real`).
@@ -246,8 +281,10 @@ pub fn readable(path: &Path, home: &Path, data: &Path) -> Option<String> {
 fn refuse(path: &Path, write: bool, project: bool, home: &Path, own: &Own) -> Option<String> {
     if let Some(why) = readable(path, home, own.data) { return Some(why); }
     let shown = path.display();
+    if under(path, own.runs) || under(own.runs, path) { return Some(format!("{shown} holds Patchguard's note of the runs going on: it is never shared.")); }
     if write {
-        if under(path, own.program) { return Some(format!("{shown} is part of Patchguard's own program: it is never writable.")); }
+        // Inside the program, or holding it (the project aside, for now): the agent could change what starts the next run.
+        if under(path, own.program) || (!project && under(own.program, path)) { return Some(format!("{shown} is or holds Patchguard's own program: it is never writable.")); }
         for locked in [home.join(".claude"), home.join(".claude.json"), home.join("Library/LaunchAgents"), home.join(".config/git"), home.join(".ssh")] {
             if under(path, &locked) || under(&locked, path) { return Some(format!("{shown} can only be shared read only: it holds what runs on the Mac on its own (Claude Code's or git's settings, login items, ssh's).")); }
         }
@@ -282,6 +319,67 @@ fn network(p: &Profile, ticked: &[&Recipe], patchbay_ports: &[u16]) -> (NetPolic
     let mut forwards: Vec<u16> = tool_ports.into_iter().chain(if net.local_all { vec![] } else { p.local_ports.clone() }).filter(|n| *n > 0 && !patchbay_ports.contains(n)).collect();
     forwards.sort(); forwards.dedup();
     (net, forwards)
+}
+
+/// Files with other names on the disk (hard links): what you keep out (`kept`: each path as written, shared or not, and
+/// whether it is hidden; and the secrets you tick, by name) is guarded under each of its names in the shares. Apple's file
+/// sharing numbers each shared folder's files apart: a file and its other name in another shared folder are two files in
+/// the VM. So every name is found here, on the Mac, by the file's identity. What can't be settled stops the run: a kept-out
+/// file with a name not found where the VM could reach it (your whole home folder with "All folders" is too big to
+/// search), or a folder that can't be looked through while a shared file has a name nowhere found.
+fn other_names(plan: &mut Plan, home: &Path, kept: &[(PathBuf, bool)], writable: &[PathBuf]) -> Result<(), String> {
+    use std::collections::{BTreeSet, HashMap};
+    let (mut names, mut count): (HashMap<(u64, u64), BTreeSet<PathBuf>>, HashMap<(u64, u64), u64>) = Default::default();
+    let mut blocked: Vec<(PathBuf, bool)> = vec![];
+    for s in plan.shares.iter().filter(|s| !(plan.home_layer && s.path == home)) {
+        let w = links(&s.path);
+        for (p, id, n) in w.files { names.entry(id).or_default().insert(p); count.insert(id, n); }
+        if let Some(b) = w.blocked { blocked.push((b, s.write)); }
+    }
+    type Names = HashMap<(u64, u64), BTreeSet<PathBuf>>;
+    let missing = |id: &(u64, u64), names: &Names, count: &HashMap<(u64, u64), u64>| (names.get(id).map_or(0, |v| v.len()) as u64) < count[id];
+    // A kept-out path outside the shares matters only through a shared file with a name not found in them.
+    let open = count.keys().any(|id| missing(id, &names, &count));
+    let shared = |q: &Path| plan.shares.iter().any(|s| q.starts_with(&s.path));
+    let mut guarded: Vec<((u64, u64), u64, bool)> = vec![];
+    for (k, hide) in kept {
+        if !open && !shared(k) { continue; }
+        let w = links(k);
+        if let Some(b) = w.blocked.filter(|_| shared(k) || open) {
+            return Err(format!("patchguard can't look through {} (a folder it can't list, or more than {LINK_WALK} entries): it can't be sure none of the files you keep out is reachable under another name. Make it readable, or keep out a part it can read.", b.display()));
+        }
+        for (p, id, n) in w.files { names.entry(id).or_default().insert(p); count.insert(id, n); guarded.push((id, n, *hide)); }
+    }
+    // The ticked secrets with other names, by name, in what was searched (in your home folder with "All folders": not looked for).
+    let secret = |p: &PathBuf| p.file_name().is_some_and(|n| plan.patterns.iter().any(|x| name_matches(&n.to_string_lossy(), x)));
+    for (id, paths) in &names { if paths.iter().any(secret) { guarded.push((*id, count[id], true)); } }
+    let unsearched = |hide: bool| (hide && plan.home_layer) || blocked.iter().any(|(_, w)| hide || *w);
+    for (id, _, hide) in &guarded {
+        if missing(id, &names, &count) && unsearched(*hide) {
+            let first = names[id].iter().next().map(|p| p.display().to_string()).unwrap_or_default();
+            return Err(format!("{first} has another name on the disk that patchguard can't find ({}), and that name could reach what you keep out. Remove the extra name, or choose the folders to share.",
+                blocked.first().map(|(b, _)| format!("it can't look through {}", b.display())).unwrap_or_else(|| "your whole home folder is shared, too big to search".into())));
+        }
+    }
+    // A secret, by name, inside a folder that couldn't be looked through, would go unseen: with a shared name elsewhere, the
+    // run doesn't start.
+    if !plan.patterns.is_empty() {
+        if let (Some((b, _)), Some(id)) = (blocked.first(), count.keys().find(|id| missing(id, &names, &count) && !guarded.iter().any(|g| &g.0 == *id))) {
+            return Err(format!("patchguard can't look through {}, and {} has another name it couldn't find, which could be a secret you ticked. Make that folder readable, or remove the extra name.",
+                b.display(), names[id].iter().next().map(|p| p.display().to_string()).unwrap_or_default()));
+        }
+    }
+    for (id, _, hide) in guarded {
+        let all = names[&id].iter().filter(|p| shared(p)).cloned();
+        if hide { plan.hidden_links.extend(all) } else { plan.locked_links.extend(all.filter(|p| writable.iter().any(|w| p.starts_with(w)))) }
+    }
+    plan.hidden_links.sort(); plan.hidden_links.dedup();
+    plan.locked_links.sort(); plan.locked_links.dedup();
+    // Each takes up to two places in the VM's guard (its table holds 1,048,576).
+    if plan.hidden_links.len() + plan.locked_links.len() > 250_000 {
+        return Err(format!("{} files you keep out have other names on the disk: more than the VM's guard can hold. Keep out a smaller part.", plan.hidden_links.len() + plan.locked_links.len()));
+    }
+    Ok(())
 }
 
 /// A setting must hold one of the words Patchbay writes (empty: the default): a typo must not open everything.
@@ -365,6 +463,11 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
         plan.patterns.extend(pats.iter().map(|x| x.to_lowercase()));
     }
     plan.patterns.sort(); plan.patterns.dedup();
+    // Every kept-out path as written, shared or not, for its other names (see other_names); Patchguard's own files too, but
+    // the VM's own state, which its shares hold.
+    let mut kept: Vec<(PathBuf, bool)> = hidden.iter().map(|h| (h.clone(), true)).chain(plan.locked.iter().map(|l| (l.clone(), false))).collect();
+    let watch = !kept.is_empty() || !plan.patterns.is_empty();
+    if let Ok(d) = std::fs::read_dir(own.data) { kept.extend(d.flatten().filter(|e| e.file_name() != "state").map(|e| (e.path(), true))); }
     // Patchguard's own data (profiles, logs, sign-ins), hidden wherever a share holds it (the home folder, with "All folders").
     hidden.push(own.data.to_path_buf());
     // A kept-out file isn't copied in at all; a kept-out folder isn't hidden only, its share goes too. A file in a
@@ -384,6 +487,7 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
     let locked = std::mem::take(&mut plan.locked);
     plan.locked = locked.into_iter().filter(|q| writable.iter().any(|w| q.starts_with(w)) && q.symlink_metadata().is_ok() && !plan.hidden.iter().any(|h| q.starts_with(h))).collect();
     plan.locked.sort(); plan.locked.dedup();
+    if watch { other_names(&mut plan, home, &kept, &writable)?; }
     for l in &plan.locked {
         let Some(root) = writable.iter().filter(|w| l.starts_with(w)).max_by_key(|w| w.components().count()) else { continue };
         let mut up = l.parent();
@@ -422,7 +526,8 @@ mod tests {
         let (home, cwd) = tree();
         let r = recipes();
         let (data, program) = (home.join(".patchguard"), cwd.join("tools/patchguard"));
-        let eng = Own { data: &data, program: &program };
+        let runs = home.join("runs-registry");
+        let eng = Own { data: &data, program: &program, runs: &runs };
         let mk = |j: &str| make(&profile(j), &cwd, &home, &eng, &[4317], &r, &bins());
         // Defaults: home read only with a layer in the VM, the project writable; nothing locked but what the profile says
         // (git and the project's files stay the agent's to change).

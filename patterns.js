@@ -44,7 +44,7 @@ const newToolbox = () => ({ skills: {}, slash: {}, mcp: {}, hooks: {}, procs: {}
 // A Stop hook is named by its script: several can run at the end of every turn.
 const stopName = cmd => { const c = String(cmd || '').trim(), f = c.split(/\s+/).find(x => /[\\/]/.test(x)); return `Stop: ${f ? path.basename(f.replace(/["']/g, '')) : c.length > 48 ? c.slice(0, 47) + '…' : c}`; };
 // ok: true, false, or null when the record does not say which hook failed.
-function hook(tb, name, ms, ok) { const h = tb.hooks[name] ||= { runs: 0, failed: 0, unknown: 0, ms: [] }; h.runs++; h.ms.push(ms || 0); if (ok === false) h.failed++; if (ok === null) h.unknown++; }
+function hook(tb, name, ms, ok) { const h = tb.hooks[name] ||= { runs: 0, failed: 0, unknown: 0, ms: [] }; h.runs++; h.ms.push(typeof ms === 'number' && Number.isFinite(ms) ? ms : 0); if (ok === false) h.failed++; if (ok === null) h.unknown++; }
 function toolUse(tb, b, t) {
   if (b.name === 'Skill') { const k = skillKey(b.input?.skill); if (k) (tb.skills[k] ||= { name: String(b.input.skill), calls: 0 }).calls++; }
   else if (b.name?.startsWith('mcp__')) tb.pend.set(b.id, { n: b.name, t });
@@ -52,7 +52,7 @@ function toolUse(tb, b, t) {
 // Lines only the toolbox reads. Returns true when the line needs nothing else.
 function toolboxLine(tb, line) {
   if (line.includes('"type":"call-started"')) { const d = parse(line); if (d?.toolUseId && tb.pend.has(d.toolUseId)) tb.go.set(d.toolUseId, Date.parse(d.timestamp) || 0); return true; }
-  if (line.includes('"type":"cost-state"')) { const d = parse(line); if (d) tb.procs[d.startTime || 0] = +d.totalCostUSD || 0; return true; }
+  if (line.includes('"type":"cost-state"')) { const d = parse(line); if (d) tb.procs[d.startTime || 0] = Number.isFinite(+d.totalCostUSD) ? +d.totalCostUSD : 0; return true; }
   if (line.includes('"type":"attachment"')) {
     if (/"type":"hook_(success|non_blocking_error|blocking_error)"/.test(line)) { const a = parse(line)?.attachment; if (a) hook(tb, a.hookName || 'Hook', a.durationMs, a.type === 'hook_success' && !a.exitCode); }
     else if (line.includes('"skill_listing"')) { const a = parse(line)?.attachment; if (a?.names) tb.listing = a.names; }
