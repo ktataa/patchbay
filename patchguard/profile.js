@@ -167,6 +167,14 @@ function toSrt(p, ctx) {
       '.ssh', '.gnupg', 'Library/LaunchAgents', '.config/autostart', '.config/systemd', '.local/bin', '.local/share/claude'].map(f => path.join(home, f)),
     ...(ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)),
     ...pathTargets((ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)), home)]);
+  // A folder you chose as writable is yours to open: this list gives way inside it, but for Patchguard's own folder and
+  // Claude Code's settings, which decide the agent's rules (a link's target included).
+  const own = [DIR, ...cc.files, ...cc.dirs];
+  const fixed = new Set([...denyWrite].filter(q => own.some(f => under(q, f))).flatMap(q => [q, resolved(q)]).filter(Boolean));
+  for (const q of [...denyWrite]) { const r = resolved(q); if (r && r !== q) denyWrite.add(r); }
+  const mine = p.folderAccess === 'chosen' ? p.folders.filter(f => f.write).flatMap(f => [x(f.path), resolved(x(f.path))]).filter(Boolean) : [];
+  for (const q of [...denyWrite]) if (mine.some(m => under(q, m)) && !fixed.has(q)) denyWrite.delete(q);
+  const builtin = new Set(denyWrite);
   if (all || p.project === 'write') write.add(ctx.cwd);
   // Its own temp folder, sockets included (Claude Code talks to itself through one there).
   if (ctx.tmp) { read.add(ctx.tmp); write.add(ctx.tmp); sockets.add(ctx.tmp); }
@@ -230,7 +238,8 @@ function toSrt(p, ctx) {
   const hidden = [...p.keepOut.filter(k => k.mode === 'hide').flatMap(k => outPaths(k.path)), ...p.secrets.flatMap(id => SECRETS[id].paths.flatMap(outPaths))];
   hidden.forEach(q => { denyRead.add(q); denyWrite.add(q); });
   p.keepOut.filter(k => k.mode === 'read').flatMap(k => outPaths(k.path)).forEach(q => denyWrite.add(q));
-  for (const q of [...denyWrite]) { const r = resolved(q); if (r && r !== q) denyWrite.add(r); }
+  // What you keep out, closed where its links lead too (the list above already is).
+  for (const q of [...denyWrite]) { if (builtin.has(q)) continue; const r = resolved(q); if (r && r !== q) denyWrite.add(r); }
   // A folder opened for reading (by a tool you ticked) inside something hidden would win over it: what you keep out wins.
   for (const q of [...read]) if (hidden.some(h => !h.includes('*') && under(q, h))) read.delete(q);
   // ~/Library exists on macOS only: elsewhere, such entries would name folders that aren't there.

@@ -285,11 +285,10 @@ fn refuse(path: &Path, write: bool, project: bool, home: &Path, own: &Own) -> Op
     if write {
         // Inside the program, or holding it (the project aside, for now): the agent could change what starts the next run.
         if under(path, own.program) || (!project && under(own.program, path)) { return Some(format!("{shown} is or holds Patchguard's own program: it is never writable.")); }
-        for locked in [home.join(".claude"), home.join(".claude.json"), home.join("Library/LaunchAgents"), home.join(".config/git"), home.join(".ssh")] {
-            if under(path, &locked) || under(&locked, path) { return Some(format!("{shown} can only be shared read only: it holds what runs on the Mac on its own (Claude Code's or git's settings, login items, ssh's).")); }
+        // Any other folder you choose may be writable: yours to decide. Claude Code's own settings decide the agent's rules.
+        for locked in [home.join(".claude"), home.join(".claude.json")] {
+            if under(path, &locked) || under(&locked, path) { return Some(format!("{shown} can only be shared read only: it holds Claude Code's own settings, which decide the agent's rules.")); }
         }
-        let system = ["/System", "/usr", "/bin", "/sbin", "/etc", "/private/etc", "/private/var/db", "/Library", "/Applications"].iter().any(|d| under(path, Path::new(d)));
-        if system || (!project && !under(path, home) && !under(path, Path::new("/Volumes"))) { return Some(format!("{shown}: only folders in your home folder or on a drive can be writable.")); }
     }
     None
 }
@@ -561,14 +560,17 @@ mod tests {
         assert!(!p.shares.iter().any(|s| s.path.starts_with(home.join(".aws"))), "kept out wins over a ticked tool");
         // Refusals.
         assert!(make(&profile(r#"{"name":"x"}"#), &home, &home, &eng, &[], &r, &bins()).is_err());
-        for bad in [r#"{"path":"~"}"#, r#"{"path":"~/.patchguard"}"#, r#"{"path":"~/.claude","write":true}"#, r#"{"path":"/etc","write":true}"#, r#"{"path":"~/Library","write":true}"#] {
+        for bad in [r#"{"path":"~"}"#, r#"{"path":"~/.patchguard"}"#, r#"{"path":"~/.claude","write":true}"#] {
             assert!(mk(&format!(r#"{{"name":"x","folderAccess":"chosen","folders":[{bad}]}}"#)).is_err(), "{bad}");
         }
         assert!(mk(r#"{"name":"x","folderAccess":"chosen","folders":[{"path":"~/.claude"},{"path":"/etc"}]}"#).is_ok(), "read only is fine");
         // The project is writable wherever you run patchguard, but in the system's folders; an added folder only in your home.
         let at = |dir: &str, j: &str| make(&profile(j), Path::new(dir), &home, &eng, &[], &r, &bins());
-        assert!(at("/opt/proj", r#"{"name":"x"}"#).is_ok() && at("/usr/local/proj", r#"{"name":"x"}"#).is_err() && at("/usr/local/proj", r#"{"name":"x","project":"read"}"#).is_ok());
-        assert!(mk(r#"{"name":"x","folderAccess":"chosen","folders":[{"path":"/opt/data","write":true}]}"#).is_err());
+        // Any other folder may be writable, when you choose it so: system folders, folders outside your home, ~/.ssh.
+        assert!(at("/opt/proj", r#"{"name":"x"}"#).is_ok() && at("/usr/local/proj", r#"{"name":"x"}"#).is_ok());
+        for ok in [r#"{"path":"/opt/data","write":true}"#, r#"{"path":"~/Library","write":true}"#, r#"{"path":"~/.ssh","write":true}"#] {
+            assert!(mk(&format!(r#"{{"name":"x","folderAccess":"chosen","folders":[{ok}]}}"#)).is_ok(), "{ok}");
+        }
         // What you keep read only, in a folder the VM can write: locked, the folders on the way pinned (the project's own
         // root is a share, never pinned), its identity and content noted for the check after the run.
         fs::create_dir_all(cwd.join("docs/api")).unwrap();

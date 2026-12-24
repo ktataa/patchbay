@@ -680,6 +680,13 @@ async function testOpenCode() {
       assert.ok(f.denyWrite.includes(q), q);
     assert.ok(!f.denyWrite.includes(path.join(h, 'work')), 'a folder an MCP server works in stays open');
     assert.ok(f.denyRead.includes(path.join(ext, '**/.env')), 'secrets in a chosen folder outside your home');
+    // A folder you choose as writable is yours: the built-in list gives way inside it, but Patchguard's and Claude Code's own.
+    const mine = P.validate({ name: 'w', folderAccess: 'chosen', folders: [{ path: '~/dotfiles', write: true }, { path: '~/.local/bin', write: true }], keepOut: [{ path: '~/dotfiles/keep.txt', mode: 'read' }] }, h).profile;
+    const g = P.toSrt(mine, { cwd: path.join(h, 'proj'), home: h, agent: 'claude', env: {} }).filesystem;
+    for (const q of ['dotfiles/zprofile', '.local/bin']) assert.ok(!g.denyWrite.includes(path.join(h, q)), q);
+    assert.ok(g.denyWrite.includes(path.join(h, 'dotfiles/keep.txt')), 'what you keep read only stays so');
+    assert.ok(g.denyWrite.includes(path.join(h, '.claude/skills')) && g.denyWrite.includes(P.DIR), 'Claude Code\'s and Patchguard\'s own stay closed');
+    assert.ok(g.denyWrite.includes(path.join(h, 'dotfiles/claude-skills')), 'Claude Code\'s skills stay closed where their link leads, in a folder you opened');
     fs.rmSync(t, { recursive: true });
   }
   // Kept-out files in the git history, or staged: patchguard warns, with the commit.
