@@ -686,6 +686,9 @@ async function testOpenCode() {
     for (const q of ['dotfiles/zprofile', '.local/bin']) assert.ok(!g.denyWrite.includes(path.join(h, q)), q);
     assert.ok(g.denyWrite.includes(path.join(h, 'dotfiles/keep.txt')), 'what you keep read only stays so');
     assert.ok(g.denyWrite.includes(path.join(h, '.claude/skills')) && g.denyWrite.includes(P.DIR), 'Claude Code\'s and Patchguard\'s own stay closed');
+    // Patchguard's program stays read only, even inside a folder you chose as writable.
+    const holds = P.validate({ name: 'p', folderAccess: 'chosen', folders: [{ path: path.dirname(P.PROGRAM), write: true }] }, h).profile;
+    assert.ok(P.toSrt(holds, { cwd: path.join(h, 'proj'), home: h, agent: 'claude', env: {} }).filesystem.denyWrite.includes(P.PROGRAM));
     assert.ok(g.denyWrite.includes(path.join(h, 'dotfiles/claude-skills')), 'Claude Code\'s skills stay closed where their link leads, in a folder you opened');
     fs.rmSync(t, { recursive: true });
   }

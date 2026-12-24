@@ -283,8 +283,9 @@ fn refuse(path: &Path, write: bool, project: bool, home: &Path, own: &Own) -> Op
     let shown = path.display();
     if under(path, own.runs) || under(own.runs, path) { return Some(format!("{shown} holds Patchguard's note of the runs going on: it is never shared.")); }
     if write {
-        // Inside the program, or holding it (the project aside, for now): the agent could change what starts the next run.
-        if under(path, own.program) || (!project && under(own.program, path)) { return Some(format!("{shown} is or holds Patchguard's own program: it is never writable.")); }
+        // The program itself, or a folder inside it: the agent could change what starts the next run. A folder holding it may
+        // be writable: the program stays read only there (see make).
+        if under(path, own.program) { return Some(format!("{shown} is Patchguard's own program, or inside it: it is never writable.")); }
         // Any other folder you choose may be writable: yours to decide. Claude Code's own settings decide the agent's rules.
         for locked in [home.join(".claude"), home.join(".claude.json")] {
             if under(path, &locked) || under(&locked, path) { return Some(format!("{shown} can only be shared read only: it holds Claude Code's own settings, which decide the agent's rules.")); }
@@ -455,6 +456,9 @@ pub fn make(p: &Profile, cwd: &Path, home: &Path, own: &Own, patchbay_ports: &[u
         let Some(q) = expand(&k.path, home).map(|q| real(&q)) else { return Err(format!("\"{}\": write it from / or from ~/.", k.path)) };
         if k.mode == "read" { plan.locked.push(q) } else { hidden.push(q) }
     }
+    // Patchguard's own program, inside a folder the VM can write (patchguard run in its own repository): read only, so the
+    // agent can't change what starts the next run.
+    if plan.shares.iter().any(|s| s.write && under(own.program, &s.path)) { plan.locked.push(own.program.to_path_buf()); }
     for id in &p.secrets {
         let (paths, pats) = secret_group(id);
         if paths.is_empty() && pats.is_empty() { return Err(format!("unknown secret group \"{id}\" in the profile")); }
@@ -529,9 +533,9 @@ mod tests {
         let eng = Own { data: &data, program: &program, runs: &runs };
         let mk = |j: &str| make(&profile(j), &cwd, &home, &eng, &[4317], &r, &bins());
         // Defaults: home read only with a layer in the VM, the project writable; nothing locked but what the profile says
-        // (git and the project's files stay the agent's to change).
+        // (git and the project's files stay the agent's to change), and Patchguard's own program, here inside the project.
         let p = mk(r#"{"name":"d"}"#).unwrap();
-        assert!(p.home_layer && p.locked.is_empty() && p.pinned.is_empty());
+        assert!(p.home_layer && p.locked == vec![program.clone()] && p.pinned == vec![cwd.join("tools")]);
         assert_eq!(p.shares, vec![Share { path: home.clone(), write: false }, Share { path: cwd.clone(), write: true }]);
         assert!(p.net.all_sites && p.net.local_all && p.masked.is_empty() && p.net.closed_ports == vec![4317] && p.forwards.is_empty());
         // Only this project, secrets kept out: .env files and keys by name, for the VM's kernel; nothing outside it.

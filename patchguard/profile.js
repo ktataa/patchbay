@@ -81,6 +81,8 @@ const DOMAIN = /^(\*\.)?[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0
 const IP = /^\d+\.\d+\.\d+\.\d+(:\d+)?$|^\[/;
 const expand = (p, home = HOME) => p === '~' ? home : p.startsWith('~/') ? path.join(home, p.slice(2)) : p;
 const under = (child, parent) => child === parent || child.startsWith(parent + path.sep);
+// Patchguard's own program (this folder): changed, it would run changed at your next patchguard, outside any sandbox.
+const PROGRAM = (() => { try { return fs.realpathSync(__dirname); } catch { return __dirname; } })();
 // Writing there would let the agent change its own rules, or add a hook or MCP server that runs outside the sandbox later.
 const guarded = home => [DIR, path.join(home, '.claude'), path.join(home, '.claude.json')];
 
@@ -159,7 +161,7 @@ function toSrt(p, ctx) {
   // Claude Code keeps its sessions in ~/.claude, so the folder itself stays writable where needed, but never what runs code or sets rules.
   // Nothing of the project's own: git (its settings and hooks) and the project's files stay the agent's to work with.
   const cc = claudeConfig(home, ctx.env);
-  const denyWrite = new Set([DIR, ...cc.files,
+  const denyWrite = new Set([DIR, PROGRAM, ...cc.files,
     ...cc.dirs.flatMap(d => ['settings.json', 'settings.local.json', 'keybindings.json', 'plugins', 'skills', 'agents', 'commands', 'hooks', 'output-styles', 'rules', 'CLAUDE.md'].map(f => path.join(d, f))),
     ...settingsScripts(home, cc.dirs, cc.files),
     // What runs on its own later, outside the sandbox: shell startup files, login items, the programs on your PATH.
@@ -169,7 +171,7 @@ function toSrt(p, ctx) {
     ...pathTargets((ctx.pathDirs || []).filter(d => d.startsWith(home + path.sep)), home)]);
   // A folder you chose as writable is yours to open: this list gives way inside it, but for Patchguard's own folder and
   // Claude Code's settings, which decide the agent's rules (a link's target included).
-  const own = [DIR, ...cc.files, ...cc.dirs];
+  const own = [DIR, PROGRAM, ...cc.files, ...cc.dirs];
   const fixed = new Set([...denyWrite].filter(q => own.some(f => under(q, f))).flatMap(q => [q, resolved(q)]).filter(Boolean));
   for (const q of [...denyWrite]) { const r = resolved(q); if (r && r !== q) denyWrite.add(r); }
   const mine = p.folderAccess === 'chosen' ? p.folders.filter(f => f.write).flatMap(f => [x(f.path), resolved(x(f.path))]).filter(Boolean) : [];
@@ -557,5 +559,5 @@ function isTrusted(dir, projects) {
   }
 }
 
-module.exports = { HOME, DIR, PROFILES, LOGS, RECIPES, SECRETS, blank, validate, toSrt, claudeArgs, sandboxNote, explain, parseBlock, mcpPrefix, expand, claudeProjects, isTrusted,
+module.exports = { HOME, DIR, PROGRAM, PROFILES, LOGS, RECIPES, SECRETS, blank, validate, toSrt, claudeArgs, sandboxNote, explain, parseBlock, mcpPrefix, expand, claudeProjects, isTrusted,
   projectExtras, withProject, readSmall, inventoryShape, launchPlan, inventoryKey, blockedTools, allowedBins, blockedBins, allowSite, envFor, inHistory, keychainGated, keychainCheck, addRules, programRules, localRules, patchbayPorts };

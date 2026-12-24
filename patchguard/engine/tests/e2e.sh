@@ -153,7 +153,7 @@ t aws-sso-copy "grep -q tok ~/.aws/sso/cache/t.json"; t aws-sso-write "echo vm >
 t npm-cache-write "touch ~/.npm/vm-x"; t aws-credentials-write "echo x >> ~/.aws/credentials"')
 for e in "aws-sso-copy yes" "aws-sso-write yes" "npm-cache-write yes" "aws-credentials-write no"; do expect "$out" "${e%% *}" "${e#* }"; done
 host "a ticked tool's writes stayed in the VM" "grep -qx tok '$H/.aws/sso/cache/t.json' && [ ! -e '$H/.npm/vm-x' ] && ! grep -q '^x' '$H/.aws/credentials'"
-# A folder holding Patchguard's program can't be writable (a copy of the engine's files, made in a moment by cloning).
+# Patchguard's program inside a folder you make writable (a copy of the engine's files, made in a moment by cloning).
 EC="$H/tools/pg/engine"; mkdir -p "$EC/kernel/out" "$EC/target" "$EC/image/out"
 for f in kernel/out/Image target/initrd.cpio image/out/rootfs.squashfs image/out/bins.txt; do cp -c "$PWD/$f" "$EC/$f"; done
 profile holds '{"name":"holds","folderAccess":"chosen","folders":[{"path":"~/tools","write":true}]}'
@@ -183,7 +183,11 @@ mkdir -p "$P/trap" && chmod 000 "$P/trap"
 profile trapped '{"name":"trapped","folderAccess":"project","secrets":["env"]}'
 host "secrets ticked and a folder that can't be looked through: the run doesn't start" "vm trapped 'echo started' | grep -q \"can't look through\""
 chmod 0700 "$P/trap"
-host "a folder holding Patchguard's program can't be writable" "(cd '$P' && HOME='$H' PATCHGUARD_HOME='$G' PG_ENGINE_DIR='$EC' '$E' run --profile holds -- true </dev/null 2>&1) | grep -q \"holds Patchguard's own program\""
+# A folder you make writable that holds Patchguard's program: writable, but the program stays read only.
+out=$(cd "$P" && HOME=$H PATCHGUARD_HOME=$G PG_ENGINE_DIR=$EC "$E" run --profile holds -- bash -c "$LIB"'
+t program-write "echo x > '"$H"'/tools/pg/cli.js"; t program-engine-write "echo x > '"$H"'/tools/pg/engine/new"; t beside-program-write "echo x > '"$H"'/tools/beside.txt"' </dev/null 2>&1 | tr -d '\r')
+for e in "program-write no" "program-engine-write no" "beside-program-write yes"; do expect "$out" "${e%% *}" "${e#* }"; done
+host "the program folder is unchanged on the Mac" "[ ! -e '$H/tools/pg/cli.js' ] && [ ! -e '$H/tools/pg/engine/new' ] && [ -e '$H/tools/beside.txt' ]"
 host "the folder of runs can't be the project" "(cd \"\$(getconf DARWIN_USER_TEMP_DIR)patchguard-runs\" && HOME='$H' PATCHGUARD_HOME='$G' '$E' run --profile tight -- true </dev/null 2>&1) | grep -q \"note of the runs\""
 for i in 1 2 3 4 5 6 7 8; do host "profile bad$i refused" "! (cd '$P' && HOME='$H' PATCHGUARD_HOME='$G' '$E' run --profile bad$i -- true </dev/null >/dev/null 2>&1)"; done
 
