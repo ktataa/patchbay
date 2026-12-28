@@ -8,6 +8,7 @@ const os = require('os');
 const { Worker } = require('worker_threads');
 const { serverLabel, stopName } = require('./patterns.js');
 const { execFile } = require('child_process');
+const usage = require('./usage');
 const oc = require('./opencode');
 const { clip, oneLine, toolLine } = require('./format');
 let openCode;
@@ -452,14 +453,24 @@ function watchRoot(root, depth) {
 // session is busy, idle, or waiting at a prompt in its terminal (a permission request, for one), and since when.
 let running = new Map(); // agent id -> { pid, status }
 const alive = pid => { try { process.kill(pid, 0); return true; } catch (e) { return e.code === 'EPERM'; } };
+const regs = new Map(); // file -> what it said last
 function readRegistry() {
   let names;
   try { names = fs.readdirSync(REGISTRY).filter(n => n.endsWith('.json')); } catch { return; }
-  const seen = new Map();
+  const seen = new Map(), procs = new Map();
+  for (const n of regs.keys()) if (!names.includes(n)) regs.delete(n);
   for (const n of names) {
     let d;
-    try { d = JSON.parse(fs.readFileSync(path.join(REGISTRY, n), 'utf8')); } catch { return; } // being rewritten: wait for the next pass rather than call it closed
-    if (d && typeof d.sessionId === 'string' && Number.isInteger(d.pid) && alive(d.pid)) seen.set(idFor('claude', d.sessionId), { pid: d.pid, status: String(d.status || ''), since: Number.isFinite(d.statusUpdatedAt) ? d.statusUpdatedAt : 0 });
+    // Being rewritten: keep what it said last rather than call it closed.
+    try { d = JSON.parse(fs.readFileSync(path.join(REGISTRY, n), 'utf8')); regs.set(n, d); } catch { d = regs.get(n); }
+    if (d && typeof d.sessionId === 'string' && Number.isInteger(d.pid) && alive(d.pid)) {
+      const id = idFor('claude', d.sessionId);
+      // One session can have two processes, its window and its background job: both count for its CPU and RAM.
+      if (!procs.has(id)) procs.set(id, []);
+      const status = String(d.status || ''), since = Number.isFinite(d.statusUpdatedAt) ? d.statusUpdatedAt : 0;
+      procs.get(id).push({ pid: d.pid, date: String(d.procStart || '').replace(/\s+/g, ' ').trim(), status, since });
+      seen.set(id, { pid: d.pid, sid: d.sessionId, procs: procs.get(id), status, since });
+    }
   }
   for (const [id, r] of seen) {
     const a = agents.get(id);
@@ -853,6 +864,8 @@ function route(req, res) {
   }
   const rp = p.match(/^\/api\/report\/(.+)$/);
   if (rp) { const r = report(decodeURIComponent(rp[1])); return r ? send(res, 200, r) : send(res, 404, { error: 'Session not found.' }); }
+  const us = p.match(/^\/api\/usage\/c(?::|%3A)([\w-]+)$/i);
+  if (us) { usage.read(us[1]).then(rows => send(res, 200, rows), e => send(res, 500, { error: e.message })); return; }
   const h = p.match(/^\/api\/history\/(.+)$/);
   if (h) {
     const id = decodeURIComponent(h[1]);
@@ -903,6 +916,10 @@ function start() {
   watchRoot(CODEX_ROOT, 4);
   readRegistry();
   setInterval(readRegistry, 2000);
+  usage.watch(() => { readRegistry(); return running; }, live => {
+    const msg = `data: ${JSON.stringify([{ op: 'usage', u: Object.fromEntries(live) }])}\n\n`;
+    for (const c of clients) c.write(msg);
+  });
   http.createServer((req, res) => { try { route(req, res); } catch (e) { console.error(e); if (!res.headersSent) send(res, 500, { error: e.message }); } })
     .on('error', e => {
       console.error(e.code === 'EADDRINUSE' ? `Port ${PORT} is already in use. Is Patchbay already running? Pick another port: PORT=4318 npm start` : e.message);
