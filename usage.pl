@@ -6,8 +6,9 @@
 use strict;
 use Time::HiRes qw(time clock_gettime CLOCK_MONOTONIC);
 my $out;
+my $from = clock_gettime(CLOCK_MONOTONIC);
 # A program that ends between the list and its reading takes its last CPU to its parent, maybe read already: list and
-# read again. One that was over before the list (Z) stays that way until its parent collects it.
+# read again, unless this Mac is slow just now. One that was over before the list (Z) stays that way until its parent collects it.
 for my $try (1 .. 4) {
   my $missed = 0;
   my @ps = `/bin/ps -axo pid=,ppid=,flags=,stat=,lstart=`;
@@ -26,6 +27,6 @@ for my $try (1 .. 4) {
     my @q = unpack('x16 Q12', $b);
     $out .= join(' ', $pid, $ppid, $q[8], $q[0] + $q[1], $q[10] + $q[11], $q[7], hex($flags) & 0x40000000 ? 2 : 1, $date) . "\n";
   }
-  last unless $missed;
+  last if !$missed || clock_gettime(CLOCK_MONOTONIC) - $from > 0.5;
 }
 print $out;

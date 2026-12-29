@@ -56,6 +56,9 @@ input::placeholder { color: var(--faint); }
 .pill.replaying { color: #CDBBF7; }
 .grow { flex: 1; }
 .top .meta { color: var(--faint); font-size: 13px; }
+.top > :not(.top-title, .grow) { white-space: nowrap; flex: none; }
+/* The title comes first: the project and time are in the list too. */
+@media (max-width: 1600px) { .top .meta:has(~ .vitals) { display: none; } }
 
 /* ---------- layout ---------- */
 main { display: grid; grid-template-columns: 290px minmax(0, 1fr); height: calc(100% - 56px); }
