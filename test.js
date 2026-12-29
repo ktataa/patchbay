@@ -4,6 +4,42 @@ const assert = require('assert');
 // Claude Code's list of running sessions is read from a temp folder (set before server.js reads its config).
 const regHome = require('fs').mkdtempSync(require('path').join(require('os').tmpdir(), 'pb-reg-'));
 process.env.CLAUDE_CONFIG_DIR = regHome;
+const usage = require('./usage');
+{ // CPU and RAM: a session counts its own processes and the commands that ended, not a session started inside it
+  const read = s => usage.parse(s.replace(/^\d.*\d$/gm, '$& 1 Mon Dec 28 10:00:00 2026'), 1);
+  const p1 = read('10 1 100 5000 0 1024000\n11 10 110 1000 0 512000\n12 11 120 300 0 0\n20 11 200 9000 0 716800\n21 20 210 700 0 0\n30 1 300 -\nnoise');
+  assert.deepEqual(p1.get(10), { ppid: 1, start: '100', own: 5000, kids: 0, kb: 1000, times: 1, date: 'Mon Dec 28 10:00:00 2026' });
+  const roots = new Map([[10, 'c:a'], [20, 'c:b'], [99, 'c:gone']]);
+  // 12 ended after 50 ms more, and 11 also ran a 400 ms command never seen; 21 ended in the other session; 13 is new
+  const p2 = read('10 1 100 5100 0 1024000\n11 10 110 1000 750 512000\n13 11 130 25 0 102400\n20 11 200 9000 710 716800');
+  assert.deepEqual([...usage.measure(p1, p2, roots)], [['c:a', { cpu: 575, kb: 1600, n: 3 }], ['c:b', { cpu: 10, kb: 700, n: 1 }]]);
+  // one session, two processes
+  assert.deepEqual([...usage.measure(p1, p2, new Map([[10, 'c:a'], [20, 'c:a']]))], [['c:a', { cpu: 585, kb: 2300, n: 4 }]]);
+  // the inner session ends: its hours of CPU are not the outer one's
+  const p3 = read('10 1 100 5100 0 0\n11 10 110 1000 10470 0\n13 11 130 25 0 0');
+  assert.equal(usage.measure(p2, p3, new Map([[10, 'c:a']])).get('c:a').cpu, 10);
+  // over but not collected yet, then a number used again by another process
+  assert.equal(usage.measure(p2, read('10 1 100 5100 0 0\n11 10 110 1000 750 0\n13 11 -\n20 11 200 9000 710 0'), roots).get('c:a').cpu, 0);
+  assert.equal(usage.measure(read('10 1 100 5000 0 0'), read('10 1 999 40 0 0'), new Map([[10, 'c:a']])).get('c:a').cpu, 40);
+  const only = new Map([[10, 'c:a']]), cpu = (...reads) => { const [a, ...rest] = reads.map(read); let q = a; usage.measure(a, a, only); return rest.map(c => { const u = usage.measure(q, c, only).get('c:a').cpu; q = c; return u; }); };
+  // a tree killed at once: 12's 60 s went to no one, and are not taken off the session
+  assert.deepEqual(cpu('10 1 100 0 0 0\n11 10 110 5 0 0\n12 11 120 60000 0 0', '10 1 100 100 6 0', '10 1 100 300 6 0'), [100, 200]);
+  // 11 ends and leaves 12 to launchd (1): still the session's, and so is what 12 starts
+  assert.deepEqual(cpu('10 1 100 0 0 0\n11 10 110 5 0 0\n12 11 120 1000 0 0', '10 1 100 0 5 0\n12 1 120 3000 0 0', '10 1 100 0 5 0\n12 1 120 4000 0 0\n13 12 130 50 0 0'), [2000, 1050]);
+  // 11 is over when read, its parent's count already has it: put off to the next reading, counted once
+  assert.deepEqual(cpu('10 1 100 0 0 0\n11 10 110 1000 0 0', '10 1 100 0 1200 0\n11 10 -', '10 1 100 0 1200 0'), [0, 200]);
+  // that part is marked late, so that it is saved even when the session is idle by then; a command never collected isn't late each time
+  const late = (...reads) => { const [a, ...rest] = reads.map(read); let q = a; usage.measure(a, a, only); return rest.map(c => { const u = usage.measure(q, c, only).get('c:a'); q = c; return !!u.late; }); };
+  assert.deepEqual(late('10 1 100 0 0 0\n11 10 110 1000 0 0', '10 1 100 0 1200 0\n11 10 -', '10 1 100 0 1200 0', '10 1 100 0 1200 0'), [false, true, false]);
+  assert.deepEqual(late('10 1 100 0 0 0\n11 10 110 1000 0 0', '10 1 100 0 0 0\n11 10 -', '10 1 100 0 0 0\n11 10 -', '10 1 100 0 1200 0'), [false, false, true]);
+  // over and never collected: the session's other commands still count
+  assert.deepEqual(cpu('10 1 100 0 0 0\n11 10 110 1000 0 0', '10 1 100 0 0 0\n11 10 -', '10 1 100 0 70 0\n11 10 -', '10 1 100 0 90 0\n11 10 -'), [0, 70, 20]);
+  // another user's program (sudo) ends after minutes nobody could read: not shown as one burst
+  assert.deepEqual(cpu('10 1 100 0 0 0\n11 10 x', '10 1 100 10 600000 0', '10 1 100 20 600050 0'), [10, 60]);
+  // a parent that ignores SIGCHLD: macOS counts its 1.1 s child twice
+  const twice = s => usage.parse(s, 1);
+  assert.equal(usage.measure(twice('10 1 100 0 0 0 2 d\n11 10 110 1000 0 0 1 d'), twice('10 1 100 0 2200 0 2 d'), only).get('c:a').cpu, 100);
+}
 const { parseClaude, parseCodex, ensureAgent, agents, readRegistry, pickFolder, report, serverLabel, readNew, runTimes } = require('./server');
 
 // Claude transcript: prompt -> tool call -> result -> final answer

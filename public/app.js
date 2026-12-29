@@ -67,6 +67,8 @@ const S = {
   pat: null, patMore: new Set(),
   // The open session's numbers (GET /api/report), read with its history.
   report: null, reportLoading: null,
+  // CPU and RAM: each running session's last reading, and the open session's saved ones.
+  usage: {}, used: null,
 };
 const dirty = {};
 let raf = 0, soonT = 0;
@@ -97,6 +99,40 @@ const busyHelpers = a => (S.kids.get(a.id) || []).reduce((n, k) => n + (display(
 // shortcut: a background command counts as awaited for its first 30 min (a dev server runs for hours; nothing says which is which).
 const awaiting = a => Object.values(a.background || {}).filter(b => Date.now() - b.t < 30 * 60e3);
 const effective = a => { const st = display(a); return (st === 'idle' || st === 'done') && (busyHelpers(a) || awaiting(a).length) ? 'working' : st; };
+// ---------- CPU and RAM ----------
+const cpuPct = (cpu, ms) => `${Math.round(100 * cpu / ms)}%`;
+const ram = kb => kb >= 1048576 ? `${(kb / 1048576).toFixed(1)} GB` : `${Math.round(kb / 1024)} MB`;
+const CPU_NOTE = '100% is one core, averaged over each reading of 2 s (the first and last can include a moment outside the run). It covers the session and every command and MCP server it started.';
+const RAM_NOTE = 'It is the memory macOS counts for these processes, compressed memory included, like Activity Monitor.';
+const useSpan = a => a.engine === 'claude' ? `<span class="use" data-use="${esc(a.id)}"></span>` : '';
+// Written straight into the page: a new reading every 2 s must not redraw the lists.
+function paintUsage() {
+  for (const el of document.querySelectorAll('[data-use]')) {
+    const u = S.run != null && el.closest('.top') ? null : S.usage[el.dataset.use], text = u ? `CPU ${u.pct}%, RAM ${ram(u.kb)}` : '';
+    if (el.textContent !== text) { el.textContent = text; el.title = u ? `${u.n} ${u.n === 1 ? 'process' : 'processes'}. ${CPU_NOTE} ${RAM_NOTE}` : ''; }
+  }
+}
+// The saved readings of a stretch of time, or null. part: how much of it they cover, when not all.
+function usedIn(t0, t1) {
+  const rows = S.used?.id === S.sel ? S.used.rows.filter(([t, ms]) => t > t0 && t - ms < t1) : [];
+  if (!rows.length) return null;
+  let cpu = 0, ms = 0, top = rows[0], kb = 0;
+  let got = 0;
+  for (const u of rows) { cpu += u[2]; ms += u[1]; got += Math.min(u[0], t1) - Math.max(u[0] - u[1], t0); if (u[2] / u[1] > top[2] / top[1]) top = u; kb = Math.max(kb, u[3]); }
+  const whole = Number.isFinite(t1) && got >= t1 - t0;
+  return { rows, avgCpu: cpuPct(cpu, ms), topCpu: cpuPct(top[2], top[1]), topRam: ram(kb), part: whole ? '' : Number.isFinite(t1) ? `${dur(got)} of ${dur(t1 - t0)}` : dur(got) };
+}
+// One row above the scrubber: a bar per reading, as tall as its share of the run's highest. Nothing where nothing was read.
+function useLane(rows, r, val, tip, cls) {
+  const span = Math.max(1, r.t1 - r.t0), max = rows.reduce((m, u) => Math.max(m, val(u)), 1e-9), W = 800, cols = new Map();
+  for (const u of rows) {
+    const a = clamp((u[0] - u[1] - r.t0) / span * W, 0, W), b = clamp((u[0] - r.t0) / span * W, 0, W);
+    for (let x = Math.floor(a); x < Math.max(b, Math.floor(a) + 1) && x < W; x++) cols.set(x, Math.max(cols.get(x) || 0, val(u)));
+  }
+  const d = [...cols].map(([x, v]) => { const h = v / max * 20; return `M${x} 22V${(22 - Math.max(h, 0.5)).toFixed(1)}h1V22z`; }).join('');
+  return `<svg class="ln-use ${cls}" viewBox="0 0 ${W} 22" preserveAspectRatio="none" role="img" aria-label="${esc(tip)}"><title>${esc(tip)}</title><path d="${d}"/></svg>`;
+}
+
 // Where a session's context compacts on its own: its own last auto-compaction, else the highest seen for that model.
 function vitals(a) {
   if (a.engine === 'opencode') return '';
@@ -107,7 +143,7 @@ function vitals(a) {
     a.ctx ? `Context of the last response: ${a.ctx.toLocaleString('en')} tokens.` : '', 'Opens its cost, tokens, time, approvals, skills, MCP servers and hooks (R).'].filter(Boolean).join('\n');
   const parts = [usd != null ? money(usd) : '', a.ctx ? `${kfmt(a.ctx)} context` : ''].filter(Boolean);
   if (S.run != null) return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="This run's tokens, time, approvals, skills, MCP servers and hooks (R)."><b>Run report</b></button>`;
-  return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="${esc(tip)}"><b>Session report</b>${parts.map(p => `<span>${esc(p)}</span>`).join('')}</button>`;
+  return `<button class="vitals" data-act="report" aria-pressed="${S.node === 'report'}" title="${esc(tip)}"><b>Session report</b>${parts.map(p => `<span>${esc(p)}</span>`).join('')}${useSpan(a)}</button>`;
 }
 const teamOf = a => { const out = []; const walk = x => (S.kids.get(x.id) || []).forEach(k => { out.push(k); walk(k); }); walk(a); return out; };
 const isTop = a => a.kind === 'session' && (!a.parentId || !S.agents.has(a.parentId));
@@ -289,6 +325,7 @@ function connect() {
 }
 const inTree = id => { let x = S.agents.get(id); for (let i = 0; x && i < 8; i++) { if (x.id === S.sel) return true; x = S.agents.get(x.parentId); } return false; };
 function apply(op) {
+  if (op.op === 'usage') { S.usage = op.u; return paintUsage(); }
   if (op.op === 'remove') {
     const affected = S.sel === op.id || inTree(op.id) || S.hist?.agents.has(op.id) || (S.hist?.loading && S.sel?.startsWith('o:'));
     S.agents.delete(op.id);
@@ -368,6 +405,7 @@ async function loadHistory(sid) {
   const history = await pending;
   if (!history || S.hist !== history) return;
   if (!history.error && !sid.startsWith('o:')) loadReport(sid);
+  if (!history.error && sid.startsWith('c:')) loadUsage(sid);
   if (S.wantRun && !history.error) {
     const { t, runT = t } = S.wantRun, runs = history.runs;
     let i = runs.length - 1;
@@ -376,6 +414,12 @@ async function loadHistory(sid) {
     if (runs[i]) { openRun(i); S.replay.t = clamp(t - 1500, runs[i].t0, runs[i].t1); }
   }
   invalidate('runs', 'canvas');
+}
+async function loadUsage(sid) {
+  try {
+    const rows = await getJSON(`/api/usage/${encodeURIComponent(sid)}`);
+    if (S.sel === sid) { S.used = { id: sid, rows }; invalidate('panel'); if (S.run != null) renderLanes(); }
+  } catch {}
 }
 async function loadReport(sid) {
   if (S.reportLoading === sid) return;
@@ -449,6 +493,11 @@ function renderPlayer() {
     let c = 0; for (const e of cx.uses) { if (e.t > R.t) break; c = e.c; }
     $('#laneCtx').textContent = c ? `Context of the last response: ${kfmt(c)} tokens` : '';
   }
+  if (cx?.used && $('#lnCpu')) {
+    const u = cx.used.find(([t, ms]) => t - ms <= R.t && R.t <= t);
+    $('#lnCpu').textContent = u ? `CPU ${cpuPct(u[2], u[1])}` : 'CPU: no reading';
+    $('#lnRam').textContent = u ? `RAM ${ram(u[3])}` : 'RAM: no reading';
+  }
   $('#rpSpeed').value = String(R.speed);
 }
 // Little ticks above the scrubber: one per action, so you can see where the busy moments are.
@@ -517,12 +566,13 @@ function renderLanes() {
     .map(k => `<span><i class="sw ${k}"></i>${ACT[k]} ${dur(act.total[k])}</span>`).join('');
   const legendMk = Object.keys(MARKS).filter(k => count[k]).map(k => `<span><b class="mk-s ${k}">${MARKS[k][0]}</b>${MARKS[k][1]}${count[k] > 1 ? ` (${count[k]})` : ''}</span>`).join('');
   const uses = lead.filter(e => e.k === 'use' && e.t >= r.t0 && e.t <= r.t1);
-  el._ctx = { uses };
+  const U = usedIn(r.t0, r.t1);
+  el._ctx = { uses, used: U?.rows };
   const R = S.report?.id === S.sel ? S.report.runs[r.i] : null;
   el.innerHTML = `<div class="ln-head"><span class="ln-chip">${dur(r.t1 - r.t0)}</span>${R ? `<span class="ln-chip">${esc(runLine(R))}</span>` : ''}<span class="ln-now" id="laneCtx"></span>${R ? `<button class="ghost" data-act="copy-run" data-i="${r.i}" title="Copy this run's summary as Markdown, for a PR or a ticket">Copy summary</button>` : ''}</div>
-    <div class="ln-body"><div class="ln-tracks"><div class="ln-band" title="What the lead agent had open at each moment, from its timestamps">${band}</div>${marks.length ? `<div class="ln-marks">${marks.slice(0, 400).join('')}</div>` : ''}<i class="ln-pos" id="lanePos"></i></div>
-      <div class="ln-labels"><span>Activity</span>${marks.length ? '<span>Events</span>' : ''}</div></div>
-    <div class="ln-legend">${legendAct}${legendAct ? '<span class="ln-sep"></span>' : ''}${legendMk || '<span>Nothing to flag in this run</span>'}</div>`;
+    <div class="ln-body"><div class="ln-tracks"><div class="ln-band" title="What the lead agent had open at each moment, from its timestamps">${band}</div>${marks.length ? `<div class="ln-marks">${marks.slice(0, 400).join('')}</div>` : ''}${U ? useLane(U.rows, r, u => u[2] / u[1], `CPU, highest reading ${U.topCpu}. ${CPU_NOTE}`, 'cpu') + useLane(U.rows, r, u => u[3], `RAM, highest reading ${U.topRam}. ${RAM_NOTE}`, 'ram') : ''}<i class="ln-pos" id="lanePos"></i></div>
+      <div class="ln-labels"><span>Activity</span>${marks.length ? '<span>Events</span>' : ''}${U ? '<span class="tall" id="lnCpu"></span><span class="tall" id="lnRam"></span>' : ''}</div></div>
+    <div class="ln-legend">${legendAct}${legendAct ? '<span class="ln-sep"></span>' : ''}${legendMk || '<span>Nothing to flag in this run</span>'}${!U && S.used?.id === S.sel ? '<span class="ln-sep"></span><span>CPU and RAM were not recorded for this run</span>' : ''}</div>`;
   renderPlayer();
 }
 async function copyRun(i) {
@@ -530,12 +580,14 @@ async function copyRun(i) {
   if (!R) return toast('The numbers of this run are still being read.');
   const T = R.time, n = (x, one, many) => `${x} ${x === 1 ? one : many}`;
   const times = [T.toolCalls >= 1000 && `tool calls open ${dur(T.toolCalls)}`, T.helpers >= 1000 && `helpers at work ${dur(T.helpers)}`, T.answers >= 1000 && `waiting for your answer ${dur(T.answers)}`, T.hooks >= 1000 && `hooks ${lat(T.hooks)}`].filter(Boolean);
+  const U = usedIn(R.t0, R.t1);
   const cmp = R.context.compactions.length, blocked = R.decisions.blocked.length;
   const events = [cmp && n(cmp, 'compaction', 'compactions'), blocked && `${blocked} blocked or refused`, R.retries && n(R.retries, 'network retry', 'network retries')].filter(Boolean);
   const md = [`**${title(a)}**: run of ${day(R.t0)} at ${clock(R.t0)}, ${dur(R.t1 - R.t0)}`, `> ${cut(R.prompt, 200)}`, '',
     ...(times.length ? [`- Time: ${times.join(', ')}`] : []),
     `- Work: ${n(R.actions, 'action', 'actions')}, ${n(R.helpers, 'helper', 'helpers')}`,
     `- Tokens: ${R.tokens.in.toLocaleString('en')} in, ${R.tokens.out.toLocaleString('en')} out`,
+    ...(U ? [`- CPU ${U.avgCpu} on average, highest ${U.topCpu}; RAM up to ${U.topRam}${U.part ? ` (recorded for ${U.part})` : ''}`] : []),
     ...(events.length ? [`- Events: ${events.join(', ')}`] : []), ...R.results.prs.map(p => `- Pull request: ${p.url}`)].join('\n');
   try { await navigator.clipboard.writeText(md); toast('Copied the run summary as Markdown.'); } catch { toast('Your browser did not allow copying.'); }
 }
@@ -592,7 +644,7 @@ function renderTop() {
     html = `${brand}<span class="crumb">/</span><span class="top-title">All agents</span><span class="grow"></span><span class="meta">${plural(working, 'session')} working right now</span>${patBtn}`;
   }
   const top = $('#top');
-  if (top._html !== html) { top.innerHTML = html; top._html = html; }
+  if (top._html !== html) { top.innerHTML = html; top._html = html; paintUsage(); }
 }
 
 // ---------- sidebar ----------
@@ -610,7 +662,7 @@ function renderSide() {
     const st = effective(a), team = teamOf(a).length;
     const detail = st === 'working' || st === 'waiting' ? cut(sentence(a), 60) : team ? `Team of ${team + 1} agents` : '';
     const sub = [a.engine === 'opencode' && 'OpenCode', detail].filter(Boolean).join(' · ');
-    return `<button class="srow${S.sel === a.id ? ' sel' : ''}" data-open="${esc(a.id)}" data-status="${st}" aria-label="${esc(`${title(a)}, ${STATUS_WORD[st] || st}`)}"><span class="lamp"></span><span><span class="s-title">${esc(title(a))}</span>${sub ? `<span class="s-sub">${esc(sub)}</span>` : ''}</span><time>${agoShort(a.lastTs)}</time></button>`;
+    return `<button class="srow${S.sel === a.id ? ' sel' : ''}" data-open="${esc(a.id)}" data-status="${st}" aria-label="${esc(`${title(a)}, ${STATUS_WORD[st] || st}`)}"><span class="lamp"></span><span><span class="s-title">${esc(title(a))}</span>${sub ? `<span class="s-sub">${esc(sub)}</span>` : ''}${useSpan(a)}</span><time>${agoShort(a.lastTs)}</time></button>`;
   };
   let html = '';
   if (needs.length) html += `<div class="g-head needs">Needs you <span class="n">${needs.length}</span></div>${needs.map(row).join('')}`;
@@ -624,7 +676,7 @@ function renderSide() {
   if (!q && sessions.length > recent.length) html += `<button class="ghost side-more" data-act="older">${S.showOlder ? 'Hide older sessions' : `Show ${plural(sessions.length - recent.length, 'older session')}`}</button>`;
   S.order = ids; // the rows as drawn, so the arrow keys follow what you see
   const el = $('#sideList');
-  if (el._html !== html) { const top = el.scrollTop; el.innerHTML = html; el._html = html; el.scrollTop = top; }
+  if (el._html !== html) { const top = el.scrollTop; el.innerHTML = html; el._html = html; el.scrollTop = top; paintUsage(); }
 }
 
 // ---------- home: everything at a glance ----------
@@ -633,13 +685,13 @@ function renderHome() {
   const tops = [...S.agents.values()].filter(isTop);
   const needs = tops.filter(a => effective(a) === 'waiting').sort((x, y) => waitKey(x) - waitKey(y)), working = tops.filter(a => effective(a) === 'working');
   const recent = tops.filter(a => !needs.includes(a) && !working.includes(a) && Date.now() - a.lastTs < 3 * 3600e3).sort((x, y) => y.lastTs - x.lastTs).slice(0, 9);
-  const tile = a => { const st = effective(a), team = teamOf(a).length; return `<button class="tile" data-open="${esc(a.id)}" data-status="${st}"><h3><span class="lamp" data-status="${st}"></span>${esc(cut(title(a), 60))}</h3><p>${esc(cut(sentence(a), 140))}</p><span class="meta">${esc(base(a.cwd))}${team ? `, team of ${team + 1}` : ''}, ${ago(a.lastTs)}</span></button>`; };
+  const tile = a => { const st = effective(a), team = teamOf(a).length; return `<button class="tile" data-open="${esc(a.id)}" data-status="${st}"><h3><span class="lamp" data-status="${st}"></span>${esc(cut(title(a), 60))}</h3><p>${esc(cut(sentence(a), 140))}</p><span class="meta">${esc(base(a.cwd))}${team ? `, team of ${team + 1}` : ''}, ${ago(a.lastTs)}</span>${useSpan(a)}</button>`; };
   const html = `<h1>Your agents</h1><p>Claude Code, Codex and OpenCode sessions on this computer, live. Pick one to see its agents as a graph: who started whom, and what each is doing right now. Every prompt you send becomes a run you can replay.</p>
     ${needs.length ? `<h2 class="needs">Needs you</h2><div class="tiles">${needs.map(tile).join('')}</div>` : ''}
     <h2 class="working">Working now</h2>${working.length ? `<div class="tiles">${working.map(tile).join('')}</div>` : '<p class="calm">No agent is working right now.</p>'}
     ${recent.length ? `<h2>Recently</h2><div class="tiles">${recent.map(tile).join('')}</div>` : ''}`;
   const el = $('#home');
-  if (el._html !== html) { el.innerHTML = html; el._html = html; }
+  if (el._html !== html) { el.innerHTML = html; el._html = html; paintUsage(); }
 }
 
 // ---------- patterns: what your agents keep redoing across sessions ----------
@@ -1157,13 +1209,14 @@ function reportInfo() {
   const ok = Object.entries(d).filter(([k]) => k !== 'blocked').sort((a, b) => b[1] - a[1]).map(([k, n]) => `${k === 'you' ? 'you approved' : APPROVED[k] || k} ${n}`).join(', ');
   const prs = R.results.prs.filter(p => /^https?:\/\//.test(p.url));
   const mcpFails = x.mcp.reduce((n, m) => n + m.errors, 0), hookMs = x.hooks.reduce((n, h) => n + h.totalMs, 0), unknownFails = x.hooks.reduce((n, h) => n + h.failedUnknown, 0);
-  const said = insights(R);
+  const said = insights(R), U = scoped ? usedIn(R.t0, R.t1) : usedIn(R.started, Infinity);
   const body = `${intro}
     ${said.length ? `<div class="r-short"><h3>In short</h3><ul>${said.map(t => `<li>${esc(t)}</li>`).join('')}</ul></div>` : ''}
     ${scoped ? fold('cost', 'Tokens', `${kfmt(R.tokens.in)} in`, cost) : fold('cost', 'Cost and tokens', c ? `${money(c.usd)} recorded` : 'cost not recorded yet', cost)}
     ${cx.largest ? fold('ctx', 'Context', `largest ${kfmt(cx.largest)}${cx.compactions.length ? `, ${plural(cx.compactions.length, 'compaction')}` : ''}`, context) : ''}
     ${fold('start', 'Loaded at startup', st.skills != null ? `${st.skills} skills listed` : '', startRows.length && `<dl>${startRows.map(([k, v]) => `<dt>${k}</dt><dd>${esc(String(v))}</dd>`).join('')}</dl>`)}
     ${fold('time', 'Time', T.turns ? `${dur(T.turns)} of turns` : '', timeRows.length && `${bars(timeRows.map(([n, v]) => [n, v, dur(v)]))}${c?.apiMs ? `<p class="help">Claude Code's own count, until it last closed: ${dur(c.apiMs)} waiting on the API, ${dur(c.toolMs)} running tools.</p>` : ''}`)}
+    ${fold('use', 'CPU and RAM', U ? `up to ${U.topCpu}, ${U.topRam}` : '', U && `<dl><dt>CPU</dt><dd>${U.avgCpu} on average, highest reading ${U.topCpu}. ${CPU_NOTE}</dd><dt>RAM</dt><dd>${U.topRam} at the highest reading. ${RAM_NOTE}</dd><dt>Recorded</dt><dd>${U.part ? `${U.part}: Patchbay reads it only while it runs${scoped ? '' : ', and saves it only while the session is busy'}` : 'The whole run'}</dd></dl>`)}
     ${fold('ok', 'Approvals', d.blocked.length ? `${d.blocked.length} blocked or refused` : 'nothing blocked', `<p class="help">${esc(ok || 'No decisions recorded.')}.</p>${table(['Blocked or refused', 'Why'], d.blocked.slice(-20).map(b => [esc(cut(describe(b.tool, b.what), 60)), esc(`${DENIED[b.why] || b.why}${b.cat ? `, ${b.cat.replace(/_/g, ' ')}` : ''}`)]))}`)}
     ${fold('skills', 'Skills', plural(x.skills.length, 'skill'), x.skills.length && table(['Skill', 'Uses', 'Loaded by'], x.skills.map(s => [esc(s.name), s.calls, s.by === 'you' ? 'you' : 'the agent'])))}
     ${fold('mcp', 'MCP servers', `${plural(x.mcp.length, 'server')}${mcpFails ? `, ${plural(mcpFails, 'failure')}` : ''}`, x.mcp.length && table(['Server', 'Calls', 'Failed', 'Usually takes'], x.mcp.map(m => [esc(m.label), m.calls, m.errors ? `<span class="bad">${m.errors}</span>` : '0', `${lat(m.medianMs)} ${m.timedFrom === 'start' ? 'once started' : 'from the call'}`])))}
@@ -1193,7 +1246,7 @@ function open(id, view = null, wantRun = null) {
   S.sel = id || null;
   S.view = id ? null : view;
   if (id) localStorage.sel = id; else localStorage.removeItem('sel');
-  S.node = null; S.run = null; S.replay = null; S.graphKey = null; S.hist = null; S.report = null;
+  S.node = null; S.run = null; S.replay = null; S.graphKey = null; S.hist = null; S.report = null; S.used = null;
   $('#home').hidden = !!id || !!S.view;
   $('#patterns').hidden = S.view !== 'patterns';
   $('#canvas').hidden = !id;

@@ -2,11 +2,11 @@
 
 See what your Claude Code, Codex and OpenCode agents are doing, live: every session, the helpers (subagents) it started, the tools and commands each one is running, and what it is waiting for. Replay any prompt you sent as an animation, and find the work your agents keep redoing from one session to the next.
 
-Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. Its one action is bringing forward a Claude Code terminal on macOS.
+Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. The only thing it saves is the CPU and RAM of your running sessions (numbers only). Its one action is bringing forward a Claude Code terminal on macOS.
 
-![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
+![A lead agent hands work to three helpers, one of which starts its own; their tools, shell commands and a background test suite light up as they run, with the session's CPU and RAM in the header](docs/media/videos/02-live-team.gif)
 
-<sub>All screenshots and recordings use made-up demo projects. Full-quality MP4s are in [`docs/media/videos`](docs/media/videos).</sub>
+<sub>*Add gift wrapping to checkout* is a real Claude Code session on a small demo project, with its measured CPU and RAM, shown here at twice its speed. The other sessions are made up. The whole run and the other recordings are in [`docs/media/videos`](docs/media/videos), as MP4s.</sub>
 
 ## Quick start
 
@@ -44,7 +44,15 @@ npx github:ktataa/patchbay
 - **Activity:** what the lead agent had open at each moment, from its timestamps: a tool call (from the call to its answer), a helper at work, a question waiting for your answer.
 - **Events:** the moments a dev looks for: ◆ compaction, ✕ blocked or refused call, ● you stepped in, ↻ network retry, ⚙ slow or failed hook, ◌ cache miss, ✦ skill loaded, ⚑ pull request, ✎ a file changed on disk, not by this agent.
 
+When Patchbay was running during the run, two more rows show the **CPU** and **RAM** it used, with the values at the moment you are watching.
+
 A legend lists only what the run contains. Hover a marker for the details, click it to jump there. **Copy summary** puts the run in Markdown on your clipboard, for a PR or a ticket.
+
+**CPU and RAM (Claude Code on macOS).** Each running session shows what it uses now, in the list, on its tile and in the header. It counts the session's process and every command and MCP server it started, read every 2 seconds (in a run, the first and last readings can include a moment outside it):
+- **CPU:** 100% is one core. Commands that finished between two readings are included: macOS adds their time to the process that started them.
+- **RAM:** the memory macOS counts for these processes, compressed memory included, like Activity Monitor.
+
+Transcripts do not hold these numbers, so Patchbay saves its own readings while a session is busy: a run from before, or made while Patchbay was closed, says it was not recorded. Helpers run inside their lead's process, so there is no figure per helper. A command that outlives the shell that started it stays with its session if Patchbay saw it there first; one that detaches between two readings is missed. When such a command ends, or any command is killed, the CPU it used since the last reading (up to 2 seconds) can be missing: macOS does not pass it on to the session. Programs of another user (`sudo`) are not counted. Nothing is recorded while the Mac sleeps.
 
 **The numbers of a session.** The **Session report** button in the header shows the cost Claude Code recorded for the session and the context of its last response. Click it, or press `R`, to open the report. It opens with a few plain sentences (what it cost and on which model, what was blocked, which server failed, how it compacted, how long its turns took). The details sit below, folded:
 - **Cost and tokens:** with the cache misses Claude Code reported and their cause.
@@ -57,9 +65,11 @@ A legend lists only what the run contains. Hover a marker for the details, click
 
 **The numbers of a run.** While you replay a run, the button becomes **Run report**: the same sections, for that run and the helpers it started. Switching runs keeps it open. A run has no cost: Claude Code records one for the whole session, when it closes.
 
+![Opening the session report: a few plain sentences, then the cost and tokens unfolded](docs/media/videos/07-session-report.gif)
+
 Each agent card shows the context of its last response, and each step in the panel says who let it run (auto mode, a permission rule, you) and how long it took from the call to its answer.
 
-![Replaying a run: helpers pop in as they were started, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
+![Replaying a run: helpers pop in as they were started, CPU and RAM rows show what the run used, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
 
 **Step details.** Click a card to see an agent's steps and conversation, a tool's calls, or how a process ended. Click a step for its command and output. Long commands and output are clipped with an ellipsis.
 
@@ -92,6 +102,7 @@ All optional, as environment variables:
 | `PATTERN_DAYS` | `60` | How far back Patterns looks. |
 | `CLAUDE_CONFIG_DIR` | `~/.claude` | Where Claude Code keeps its data, if you moved it. |
 | `CODEX_HOME` | `~/.codex` | Where Codex keeps its data, if you moved it. |
+| `PATCHBAY_HOME` | `~/.patchbay` | Where Patchbay saves the CPU and RAM readings. |
 | `PATCHBAY_OPENCODE` | `1` | Set to `0` to disable OpenCode discovery and all CLI calls. |
 
 ```bash
@@ -105,7 +116,7 @@ Your transcripts hold your prompts, your code and whatever your agents read, so 
 - It listens on `127.0.0.1` only, and answers only to `localhost` (this blocks DNS rebinding).
 - It refuses anything but reads, except **Go to its terminal**, which only Patchbay's own page can ask for. It brings a window forward and never types into it. It also refuses requests made by other websites open in your browser.
 - The page runs only its own script (a strict Content Security Policy), and all transcript text is escaped before display.
-- It makes no network requests of its own and writes nothing to disk. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
+- It makes no network requests of its own and saves one thing: the CPU and RAM readings of your running sessions, in `~/.patchbay/usage`, one file per session, readable by you only. They hold times and numbers, no text, and are deleted 60 days after the session's last one. Delete the folder whenever you like. When `opencode` is installed and the local service is running, Patchbay runs `opencode api get` against that service on `127.0.0.1`, including for its event stream. Your browser only remembers your view (selected session, folded projects, zoom).
 
 Do not expose its port to a network: anyone who can reach it can read your transcripts.
 
@@ -117,9 +128,11 @@ Do not expose its port to a network: anyone who can reach it can read your trans
 curl -s localhost:4317/api/report/c:<session-id> | jq '.runs[] | {prompt, tokens, time, blocked: (.decisions.blocked | length)}'
 ```
 
+`GET /api/usage/<session id>` returns a session's saved CPU and RAM readings, each as `[when it ended, its length in ms, CPU time used in ms, memory in KB, processes]`.
+
 ## How it works
 
-`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, and parses new transcript lines as they are written. `opencode.js` listens to the OpenCode event stream and refreshes recent messages, permissions and questions for sessions that changed.
+`server.js` watches `~/.claude/projects` (each session, and its helpers in `subagents/`) and `~/.codex/sessions`, reads Claude Code's list of running sessions in `~/.claude/sessions`, and parses new transcript lines as they are written. `usage.js` reads the CPU and RAM of the running sessions from the macOS kernel, through `usage.pl` and the Perl that comes with macOS. `opencode.js` listens to the OpenCode event stream and refreshes recent messages, permissions and questions for sessions that changed.
 
 The server sends changes to the page over Server-Sent Events. Opening a session loads its history to build its runs. `patterns.js` scans weeks of history in a worker thread. `public/` is the page: plain HTML, CSS and JavaScript.
 
