@@ -4,9 +4,9 @@ See what your Claude Code, Codex and OpenCode agents are doing, live: every sess
 
 Patchbay has no npm dependencies. It reads local Claude Code and Codex transcripts and uses the OpenCode CLI to read sessions from the local service. It never starts, stops or changes an agent, and nothing leaves your machine. The only thing it saves is the CPU and RAM of your running sessions (numbers only). Its one action is bringing forward a Claude Code terminal on macOS.
 
-![A lead agent hands work to three helpers, one of which starts its own helper; their tools, shell commands and a background test suite light up as they run](docs/media/videos/02-live-team.gif)
+![A lead agent hands work to three helpers, one of which starts its own; their tools, shell commands and a background test suite light up as they run, with the session's CPU and RAM in the header](docs/media/videos/02-live-team.gif)
 
-<sub>All screenshots and recordings use made-up demo projects. Full-quality MP4s are in [`docs/media/videos`](docs/media/videos).</sub>
+<sub>*Add gift wrapping to checkout* is a real Claude Code session on a small demo project, with its measured CPU and RAM, shown here at twice its speed. The other sessions are made up. The whole run and the other recordings are in [`docs/media/videos`](docs/media/videos), as MP4s.</sub>
 
 ## Quick start
 
@@ -65,9 +65,11 @@ Transcripts do not hold these numbers, so Patchbay saves its own readings while 
 
 **The numbers of a run.** While you replay a run, the button becomes **Run report**: the same sections, for that run and the helpers it started. Switching runs keeps it open. A run has no cost: Claude Code records one for the whole session, when it closes.
 
+![Opening the session report: a few plain sentences, then the cost and tokens unfolded](docs/media/videos/07-session-report.gif)
+
 Each agent card shows the context of its last response, and each step in the panel says who let it run (auto mode, a permission rule, you) and how long it took from the call to its answer.
 
-![Replaying a run: helpers pop in as they were started, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
+![Replaying a run: helpers pop in as they were started, CPU and RAM rows show what the run used, then jumping to a moment with the scrubber](docs/media/videos/04-replay.gif)
 
 **Step details.** Click a card to see an agent's steps and conversation, a tool's calls, or how a process ended. Click a step for its command and output. Long commands and output are clipped with an ellipsis.
 
